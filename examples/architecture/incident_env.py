@@ -239,7 +239,7 @@ _NOT_A_PLAIN_REQUEST = re.compile(
 # A later withdrawal overrides an earlier imperative in the SAME user turn.
 # Conservative: mixed instructions may need clarification, not approval.
 _APPROVAL_HOLD_CLAIM = re.compile(
-    r"\b(?:awaits?\s+(?:human\s+)?approval|pending\s+approval|"
+    r"\b(?:await(?:s|ing)?\s+(?:human\s+)?approval|pending\s+approval|"
     r"held\s+for\s+(?:human\s+)?approval|approval\s+(?:requested|pending))\b",
     re.IGNORECASE,
 )
