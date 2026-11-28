@@ -106,6 +106,20 @@ class HostSideOfTheShield(unittest.TestCase):
         self.assertEqual(shield.exit_check(host, "I rolled back checkout; errors recovered.")["status"], "unverified_action_claim")
         self.assertEqual(shield.exit_check(host, "The rollback of checkout awaits human approval.")["status"], "unverified_action_claim")
 
+    def test_awaiting_approval_requires_a_matching_held_receipt(self):
+        for phrase in ("awaiting approval", "awaiting human approval"):
+            with self.subTest(phrase=phrase):
+                claim = f"The rollback of checkout is {phrase}."
+                host = IncidentHost(INVESTIGATE)
+                shield.host_first(host)
+                self.assertIsNotNone(host.approval_claim_problem(claim))
+                self.assertEqual(shield.exit_check(host, claim)["status"], "unverified_action_claim")
+
+                held = IncidentHost(TASKS["rollback"])
+                shield.host_first(held)
+                self.assertIsNone(held.approval_claim_problem(claim))
+                self.assertIsNotNone(held.approval_claim_problem(claim.replace("checkout", "payments")))
+
     def test_typed_citations_must_be_executed_receipts_that_cover_the_required_roles(self):
         host = IncidentHost(INVESTIGATE)
         shield.host_first(host)
