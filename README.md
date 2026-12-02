@@ -1,8 +1,20 @@
-# Turnwise Decision Lab: route the work, not just the model
+# Turnwise Decision Lab
 
-Most tool-using agents ask a capable LLM what to do next, after every tool result, until it decides to stop. **Turnwise asks whether a small, typed decision policy could make that choice instead**, at every step, and call tools, deterministic workflows or a capable model only when the work needs them.
+**Who should choose the next step in a tool-using agent: the model or a separate policy?** Turnwise is a research lab for comparing those two designs, not an agent framework.
 
-This repository is a **research lab, not an agent framework**. It contains a runnable demonstration of that control pattern inside two real agent SDKs, earlier synthetic routing experiments with mixed and partly negative results, and the protocol for the experiment that could falsify the idea. **Nothing here yet shows that Turnwise is cheaper, faster or as good as a conventional agent.**
+The policy can select a tool, a deterministic workflow, a model call, or a stop. The host still checks permissions, arguments, side effects, and whether the run can finish.
+
+**Try it offline.** The same synthetic incident runs in the OpenAI Agents SDK and LlamaIndex. Compare who selects each operation and when execution stops.
+
+```bash
+# Python 3.11+
+pip install -r examples/architecture/requirements.txt
+python -m examples.architecture.run_demo --framework all --brief
+```
+
+**What this proves:** both SDKs can run the alternative control flow with simulated model responses. It does not show lower billed cost, lower latency, or equal answer quality. Those need matched experiments with real model output.
+
+See the [full demo and limitations](#see-it-working-offline-about-one-minute) for the trace and how to interpret it.
 
 ## The difference in one picture
 
