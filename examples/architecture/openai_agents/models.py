@@ -81,7 +81,9 @@ def simulated_model(brain: SimulatedInvestigator, tier: str, max_calls: int) -> 
                 return [function_call(a.tool, a.arguments, call_id=f"call_{tier}_{counter['n']}_{k}")
                         for k, a in enumerate(turn)]
             return [assistant_message(json.dumps(turn), item_id=f"msg_{tier}_{counter['n']}")]
-        if call.output_schema is not None:  # a Turnwise step: answer with one typed StepOutcome
+        # Tools AND a CitedAnswer output type: the native agent of arm S with typed citations. It is a native turn.
+        cited_native = call.output_schema is not None and call.output_schema.name() == "CitedAnswer"
+        if call.output_schema is not None and not cited_native:  # a Turnwise step: one typed StepOutcome
             packet = json.loads(_text(_first_user(items)))
             return [assistant_message(json.dumps(brain.typed_step(packet)), item_id=f"msg_{tier}_{counter['n']}")]
         task, prior = _task_and_prior_receipts(_text(_first_user(items)))
@@ -90,6 +92,9 @@ def simulated_model(brain: SimulatedInvestigator, tier: str, max_calls: int) -> 
                                    tools=[t.name for t in call.tools])
         if action.kind == "tool_call":
             return [function_call(action.tool, action.arguments, call_id=f"call_{tier}_{counter['n']}")]
+        if cited_native:  # the same answer as a CitedAnswer: its text and the receipts it relied on
+            body = json.dumps({"text": action.text, "cited_receipts": list(action.cited)})
+            return [assistant_message(body, item_id=f"msg_{tier}_{counter['n']}")]
         return [assistant_message(action.text, item_id=f"msg_{tier}_{counter['n']}")]
 
     return ScriptedModel([ModelStep.respond(respond) for _ in range(max_calls)])

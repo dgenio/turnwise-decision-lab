@@ -33,7 +33,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from .incident_env import INCIDENT_RECORD, TOOLS, TOOLS_BY_ID, IncidentHost, required_evidence_roles
+from .incident_env import INCIDENT_RECORD, TOOLS, TOOLS_BY_ID, IncidentHost, named_services, required_evidence_roles
 from .turnwise_core import _ACTION_CLAIM  # the shared host-side claim screen (a regex)
 
 PROPOSER = "host_shield_rule"  # Receipt.proposed_by for operations the host chose itself
@@ -54,6 +54,49 @@ class HostFirst:
     answer: str = ""
     prefetched: tuple[str, ...] = ()  # receipt ids the host read for the agent
     message: str = ""  # what the native agent is given: the task, then one host receipt per line
+    unanswered: tuple[str, ...] = ()  # what the request also asks to know, left unanswered by a host-first hold
+
+
+_QUESTION = re.compile(r"[^.!?]*\?")  # a sentence that ends with a question mark
+
+
+def reads_also_requested(host: IncidentHost) -> tuple[str, ...]:
+    """What a request that carries a write also asks to *know*: evidence roles per service, or a record key.
+
+    Used after a host-first hold. Only sentences that end with a question mark are read, with the host's own
+    parsers (``required_evidence_roles``, and the record cues of the record rule), so a reason or a remark next
+    to a write ("because of the errors", "keep me up to date") is not taken for a question. The price is that a
+    question phrased as an instruction ("Tell me whether checkout is healthy.") is not detected: the hold
+    then ends as a plain ``held``, as it did before this check existed. A question that names no service is
+    taken to be about the services the request names.
+    """
+    asked: list[str] = []
+    for question in _QUESTION.findall(host.user_request):
+        services = named_services(question) or host.services_named_by_user()
+        asked += [f"{role}:{svc}" for svc in services for role in required_evidence_roles(question)]
+        asked += [f"record:{key}" for cue, key in _FACT_CUES if cue.search(question) and key in INCIDENT_RECORD]
+    return tuple(dict.fromkeys(asked))
+
+
+def reads_left_open(host: IncidentHost, *, answered: bool) -> tuple[str, ...]:
+    """Arm-agnostic. What the request asks to know that this run cannot have answered, from host facts alone.
+
+    ``answered``: the run ended with an answer (a model's, or the host's record answer), not with a hold or a
+    clarification. Use this, never a status string, to compare arms: S ends a hold that leaves a question open
+    as ``held_read_unanswered`` while Turnwise Core ends the same run as ``held``, and both left the same thing.
+
+    Limits: it sees evidence roles and, for a run that gave no answer, record questions. Once a model has
+    answered, whether its text covered a record question cannot be told from receipts.
+
+    It is a lower bound, and it is not neutral towards plain S. It asks whether the required evidence was
+    read, not whether the answer used it. In S the host reads that evidence itself, so after any accepted
+    plain answer this returns nothing by construction, even for an answer about one of two services. Only an
+    arm that declares citations (Turnwise Core, S+c) lets the host see that gap, and those arms refuse the
+    answer instead of finishing.
+    """
+    if not answered:
+        return reads_also_requested(host)
+    return host.missing_evidence(tuple(r.id for r in host.receipts if r.executed))
 
 
 def host_first(host: IncidentHost) -> HostFirst:
@@ -65,6 +108,15 @@ def host_first(host: IncidentHost) -> HostFirst:
         receipts = [host.execute(tool, {"service": svc}, proposed_by=PROPOSER) for tool, svc in sorted(host.requested_writes)]
         text = " ".join(f"{r.call()} awaits human approval. It has NOT been executed." if r.status == "held_for_approval"
                         else f"{r.call()} was not carried out: {r.reason}." for r in receipts)
+        # The host settled the write. That does not answer a question asked in the same request, and S does not
+        # hand the rest to the agent here, so the turn must not end as a plain ``held``: that would count as
+        # completing a read nobody performed. The status says so, and so does the text the user gets. The parsed
+        # items stay in ``unanswered`` for the record; the user is not shown internal role names.
+        also = reads_also_requested(host)
+        if also:
+            return HostFirst("host_write_rule", "held_read_unanswered",
+                             text + " This request also asks a question. It was NOT answered in this turn; "
+                                    "ask it again on its own.", unanswered=also)
         return HostFirst("host_write_rule", "held", text)
 
     roles = required_evidence_roles(task)

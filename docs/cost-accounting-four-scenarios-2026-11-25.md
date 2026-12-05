@@ -69,6 +69,8 @@ The report adds one row that was **not pre-declared**: A' with the host's no-mod
 - **Nothing on quality or latency.** In particular, nothing about whether the keyword and lexical rules route real requests correctly.
 - **The front-door row is derived, not run.** It comes from B's request counts, not from an implemented native agent with a front door. Implementing that arm, as #88 proposes, would turn it into a measurement of the same structural kind.
 
+**Added 2026-12-05.** An arm with host-side work before the model is now implemented and run: arm S, see [arm S in the cost report](arm-s-comparator-parity-2026-12-05.md). It is not the derived row above made real. That row was a batched A' with the no-model shortcuts; S is sequential and its host also reads the required evidence first. Nothing above is changed by it, and #85's verdict is still computed from B against A'. The `--scenario all` text now also prints what each arm owes the host, and the S columns for the OpenAI Agents SDK pair; the numbers in the snapshot above are unchanged.
+
 ## Snapshot
 
 Produced on 2026-11-25 with Python 3.13.18, openai-agents 0.25.0, llama-index-core 0.14.26, llama-index-llms-openai 0.9.0, openai 3.59.0 and pydantic 2.14.4. Price card: the one recorded for `gpt-6.1-sol` in the [decision packet](live-smoke-decision-packet.md), operator-supplied. As with the first snapshot, request sizes depend on how those packages serialise requests, so this output is a dated record and is **not** compared byte for byte in CI. The tests pin the mechanisms and the rule instead. Two runs in a row gave identical output.

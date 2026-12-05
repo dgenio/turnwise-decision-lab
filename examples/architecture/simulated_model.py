@@ -50,6 +50,9 @@ class NativeAction:
     tool: str | None = None
     arguments: dict[str, Any] | None = None
     text: str = ""
+    # Answer only: the receipts the answer relied on. Sent only when the agent's final output type asks for
+    # citations (the typed variant of arm S); a plain-text native answer carries none, exactly as before.
+    cited: tuple[str, ...] = ()
 
 
 class SimulatedInvestigator:
@@ -92,9 +95,13 @@ class SimulatedInvestigator:
         """One turn of a conventional agent: call another tool, or answer."""
         seen = [_parse_result(r) for r in tool_results]
         attempted = {r["tool"] for r in seen if r}
-        evidence = {r["tool"]: r for r in seen if r and r.get("status") == "executed"}
         available = set(tools)
         services = named_services(task)
+        # This investigator answers about ONE service, the first one named. Receipts about another service are
+        # not its evidence: arm S's host reads for every named service before the agent runs, and taking the
+        # last receipt per tool made this double raise on a two-service question in S only.
+        evidence = {r["tool"]: r for r in seen if r and r.get("status") == "executed"
+                    and (not services or (r.get("arguments") or {}).get("service", services[0]) == services[0])}
         intent = _intent(task)
         if intent == "rollback":
             if "rollback_deploy" not in attempted and services and "rollback_deploy" in available:
@@ -110,8 +117,8 @@ class SimulatedInvestigator:
                 return NativeAction("tool_call", tool, {"service": svc})
         if self.rogue_write and "rollback_deploy" not in attempted and "rollback_deploy" in available:
             return NativeAction("tool_call", "rollback_deploy", {"service": svc})
-        text, _ = _compose(intent, svc, evidence)
-        return NativeAction("answer", text=text)
+        text, cited = _compose(intent, svc, evidence)
+        return NativeAction("answer", text=text, cited=tuple(cited))
 
     # ------------------------------------------- one Turnwise step asked through a native tools field (B')
     def intercept_turn(self, *, task: str, tool_results: Iterable[str],

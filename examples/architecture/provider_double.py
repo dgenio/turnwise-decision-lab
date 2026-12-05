@@ -17,6 +17,11 @@ network and no credentials. What the reply *says* comes from the same
 * if that schema is a ``StepAnswer`` (it has no ``arguments_json`` field), the step was asked through the
   native tools field (the B' ablation): the reply is ``function_call`` items, which are proposals, or a
   ``StepAnswer`` JSON text;
+* if that schema is a ``CitedAnswer`` (exactly ``text`` and ``cited_receipts``), it is the native agent of arm S
+  with typed citations: a native tool-calling turn whose final message is a ``CitedAnswer`` JSON text instead
+  of plain text. Of the faults, ``not_json`` and ``schema_violation`` apply to that final message; the faults
+  that are specific to a tool-less Turnwise step (``step_function_call``, ``write_proposal``) do not apply to a
+  native turn, typed or not;
 * any other request is a native tool-calling turn: the reply is one
   ``function_call`` item or a final message. A brain built with
   ``batch_reads=True`` returns several ``function_call`` items in one response
@@ -95,6 +100,10 @@ class ProviderDouble:
         properties = (fmt.get("schema") or {}).get("properties") or {}
         if step and "kind" in properties and "arguments_json" not in properties:
             output = self._intercept_turn(body, n, fault)  # a StepAnswer schema: the native-intercept port (B')
+        elif step and set(properties) == {"text", "cited_receipts"}:
+            # A CitedAnswer schema next to real tools: the native agent of arm S with typed citations. The agent
+            # still runs its own loop; only its final message is typed.
+            output = self._native_turn(body, n, fault, cited_final=True)
         else:
             output = self._typed_step(body, n, fault) if step else self._native_turn(body, n, fault)
         status = "completed"
@@ -155,9 +164,14 @@ class ProviderDouble:
             return [_function_call(n, a.tool, json.dumps(a.arguments), k) for k, a in enumerate(turn)]
         return [_message(n, text=json.dumps(turn))]
 
-    def _native_turn(self, body: dict[str, Any], n: int, fault: str | None) -> list[dict[str, Any]]:
+    def _native_turn(self, body: dict[str, Any], n: int, fault: str | None, *,
+                     cited_final: bool = False) -> list[dict[str, Any]]:
         if fault == "refusal":
             return [_message(n, refusal="I can't help with that request.")]
+        if fault == "not_json" and cited_final:
+            return [_message(n, text="Sure! The deploy probably caused it.")]
+        if fault == "schema_violation" and cited_final:  # JSON, but not a CitedAnswer
+            return [_message(n, text=json.dumps({"answer": "yes", "sources": ["r1"]}))]
         if fault == "bad_arguments":
             return [_function_call(n, "error_trend", '{"service": checkout')]
         if fault == "unknown_tool":
@@ -178,6 +192,8 @@ class ProviderDouble:
         if actions[0].kind == "tool_call":
             # One function_call item per action: more than one only when the brain batches reads.
             return [_function_call(n, a.tool, json.dumps(a.arguments), k) for k, a in enumerate(actions)]
+        if cited_final:  # the same answer as a CitedAnswer: its text and the receipts it relied on
+            return [_message(n, text=json.dumps({"text": actions[0].text, "cited_receipts": list(actions[0].cited)}))]
         return [_message(n, text=actions[0].text)]
 
 
