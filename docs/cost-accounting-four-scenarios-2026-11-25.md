@@ -69,7 +69,7 @@ The report adds one row that was **not pre-declared**: A' with the host's no-mod
 - **Nothing on quality or latency.** In particular, nothing about whether the keyword and lexical rules route real requests correctly.
 - **The front-door row is derived, not run.** It comes from B's request counts, not from an implemented native agent with a front door. Implementing that arm, as #88 proposes, would turn it into a measurement of the same structural kind.
 
-**Added 2026-12-05.** That arm is now implemented and run: see [arm S in the cost report](arm-s-comparator-parity-2026-12-05.md). Nothing above is changed by it, and #85's verdict is still computed from B against A'.
+**Added 2026-12-05.** An arm with host-side work before the model is now implemented and run: arm S, see [arm S in the cost report](arm-s-comparator-parity-2026-12-05.md). It is not the derived row above made real. That row was a batched A' with the no-model shortcuts; S is sequential and its host also reads the required evidence first. Nothing above is changed by it, and #85's verdict is still computed from B against A'. The `--scenario all` text now also prints what each arm owes the host, and the S columns for the OpenAI Agents SDK pair; the numbers in the snapshot above are unchanged.
 
 ## Snapshot
 

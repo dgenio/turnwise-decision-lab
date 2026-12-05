@@ -83,7 +83,7 @@ One behaviour is shared by typed S and by Core and is pinned by a test, not fixe
 
 Not fixed, and not specific to S: the host's approval-claim screen on `main` matches "awaits approval" and "pending approval" but not "awaiting approval", so an answer that says a rollback "is awaiting human approval" when nothing is held passes in both implementations. The screen is documented as narrow and lexical.
 
-**Added 2026-12-05.** Two statements in the section above no longer hold on `main`: the "awaiting approval" gap was fixed by [PR #109](https://github.com/dgenio/turnwise-decision-lab/pull/109), and the simulated model now speaks the typed format. Arm S is also executed in the offline cost report, and a host-first hold no longer counts as completing a question asked in the same request. See [the 2026-12-05 note](arm-s-comparator-parity-2026-12-05.md).
+**Added 2026-12-05.** One statement in the section above no longer holds on `main`: the "awaiting approval" gap was fixed by [PR #109](https://github.com/dgenio/turnwise-decision-lab/pull/109). A second stops holding with the change that adds this paragraph: the simulated model then speaks the typed format. The same change runs arm S in the offline cost report, and makes S say so when a host-first hold leaves a question in the same request unanswered. See [the 2026-12-05 note](arm-s-comparator-parity-2026-12-05.md).
 
 ## Kill rule (pre-declared in #88, copied unchanged)
 

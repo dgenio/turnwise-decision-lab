@@ -34,7 +34,17 @@ The default did not change. S stays plain everywhere it was plain.
 - **Verdict:** `CORE AT LEAST 15% CHEAPER` if B vs S+c is at or below -15% in every deciding row, `CORE NOT 15% CHEAPER` if it is above -15% in every one, `MIXED` otherwise.
 - **Prediction, written with the rule:** Core is not at least 15% cheaper than S.
 
-The prediction was not blind. Two things were known when it was written: the showcase-only numbers of the archived [PR #101](https://github.com/dgenio/turnwise-decision-lab/pull/101) (B between 2% and 44% above typed S on `investigate`), and the derived front-door row (B within -1% to +3% of A').
+**How much the ordering is worth.** Less than "pre-declared" suggests. The verdict was close to determined when the rule was written:
+
+- The rule itself names two things that were known: the showcase-only numbers of the archived [PR #101](https://github.com/dgenio/turnwise-decision-lab/pull/101) (B between 2% and 44% above typed S on `investigate`), and the derived front-door row (B within -1% to +3% of A').
+- It does not name a third, which the independent review pointed out. The [role-inversion note](role-inversion-2026-11-21.md) on `main` already said that S ends each of the four tasks as Core does, with the same number of model calls, and tests on `main` pinned 0 requests for `severity` and `rollback`. Only the size of the `status` difference was open.
+- What the ordering does establish: the comparator (S+c, not plain S), the deciding rows and the threshold were not chosen after seeing which choice favoured which arm. Commit `c135d86` contains constants, the verdict function and tests on hand-made rows; no code path in it can produce an S number.
+- What it cannot establish: that no S number was computed in a working tree before that commit. None was, and nothing in the repository can prove it.
+
+Two things were added **after** the rule and after the first result, and are labelled as such in the code:
+
+- `S_ACCEPTED`, the list of endings that count as a valid S run (second commit).
+- `guarded_shield_verdict`, added at the reviewer's request. It can only turn a verdict into `NOT EVALUABLE`: when B or S+c failed or raised in any scenario, when the run is not over the four demo scenarios, when one of the four deciding rows is missing, or when a deciding value equals the threshold after rounding to 0.1. It withheld nothing in this run, so the verdict below is exactly what the rule computes. The rule's text and function are byte-identical to `c135d86`.
 
 ### Result
 
@@ -53,11 +63,11 @@ The prediction was not blind. Two things were known when it was written: the sho
 
 Reading:
 
-1. **With the same front door, Turnwise Core has no structural cost advantage on these four scenarios.** It comes out 2% to 7% above the arm with the same citation obligation. The -46% to -49% that #85's falsifier found against A' is not there against S.
-2. **This is the executed version of the post-hoc row, and it agrees with it.** The derived row put B within -1% to +3% of a batched native agent behind the front door. S is sequential and its host reads first, so the two rows are not the same arm; both say the saving was the front door.
-3. **S sends no request exactly where Core sends none**, and ends with the same status there. A test checks it per scenario.
-4. **The typed variant costs more than the plain one**, by 1% to 3% in the deciding rows, because its answer schema travels with every request. That is the price of the citation obligation, and it is why B is compared with S+c.
-5. **#85's own verdict is untouched.** It is still computed from B against A' and still reads FALSIFIED.
+1. **Against an arm with host-side work before the model, Turnwise Core has no structural cost advantage on these four scenarios.** In the deciding rows it comes out 2% to 7% above the arm with the same citation obligation (all eleven rows: +1% to +27%). The -46% to -49% that #85's falsifier found against A' is not there against S.
+2. **This is consistent with the post-hoc row. It is not that row executed.** The derived row was a batched native agent (A') charged nothing where Core sent nothing. S is a different arm: it is sequential, and its host also reads the required evidence before the agent runs. On `status` S sends 1 request where A' sends 2, and that comes from the host's read, not from a no-model shortcut. So the S rows cannot separate the two kinds of host-side work.
+3. **S sends no request exactly where Core sends none**, and ends with the same status there. A test checks it per scenario, for S and S+c.
+4. **On these four scenarios the typed variant costs 1% to 3% more than the plain one** in the deciding rows. Between a quarter and a third of that difference is a slightly longer final output (27 synthetic tokens); the rest is the answer schema travelling with every request. This is not a general price of the citation obligation. On a question with no evidence contract ("Who wrote the last checkout deploy?") plain S finishes in 1 request, and S+c ends as `insufficient_evidence` after 2 requests and one feedback round.
+5. **#85's own verdict is untouched.** It is still computed from B against A' and still reads FALSIFIED. A test now recomputes every comparison column from the dollars it claims to compare.
 
 ### What this does not show
 
@@ -74,9 +84,11 @@ What the rehearsal pins (`ProviderDoubleRehearsal` in `tests/test_architecture_s
 
 - Every request of the typed loop carries the real tools **and** the answer schema.
 - The count of model requests that S reports equals what reached the wire.
-- Prose where the typed answer should be ends the run as `native_agent_failed`. The two requests made are counted and there is no third.
+- Prose where the typed answer should be ends the run as `native_agent_failed`. The two requests made are counted and there is no third. JSON that is not a `CitedAnswer` ends the same way.
 - A write the provider returns is rejected by the host inside the typed loop.
 - HTTP 429, HTTP 500 and a timeout each end the run after one request.
+
+The double recognises the typed native turn by the answer schema alone. The two faults that are specific to a tool-less Turnwise step (`step_function_call`, `write_proposal`) do not apply to a native turn; the native equivalent, `write_call`, is rehearsed.
 
 This is wire compatibility with a simulated endpoint. Typed output next to tools on a real provider is **not tested**.
 
@@ -85,32 +97,52 @@ This is wire compatibility with a simulated endpoint. Typed output next to tools
 Every arm in the report now states what it owes the host (`CITATION_OBLIGATIONS`), and the report lists the pairs with the same obligation. There is one: B and S+c.
 
 - Plain S is stricter than A, which owes nothing, and weaker than B.
-- A column that pairs unequal obligations is still printed, and says so. It never decides.
+- Of the two S columns, B vs plain S pairs unequal obligations. It is printed, labelled, and does not decide the reading against S.
+- **#85's falsifier is not covered by this.** It decides on B vs A', which is also an unequal pair (declared citations against none). That rule was declared on 2026-11-25 and is left as declared.
+- Both the single-scenario report and `--scenario all` print what each arm owes. A test ties the wording for S and S+c to what `exit_check` enforces.
 - `python -m examples.architecture.run_demo --shielded` still shows plain S. Its trace title says which variant ran.
 
 ## 4. Compound requests: a hold is not a completed read
 
-**Finding.** "Roll back checkout. Also, is checkout healthy right now?" ended as `held` in S, in Turnwise Core, and with the simulated native agent. The write was held correctly. The question was never answered and nothing in the result said so.
+**Finding.** "Roll back checkout. Also, is checkout healthy right now?" ended as `held` in S and in Turnwise Core, and as `completed` with the simulated native agent, whose answer was about the rollback only. The write was held correctly in all three. The question was never answered and nothing in the result said so.
 
-**What changed, in S only.** When the host holds a requested write and its own parsers also read a question in the request, the run ends as `held_read_unanswered`. The text for the user names what was left and says it was not answered. The cost report does not accept this status as a completed run.
+**What changed, in S only.** When the host settles a requested write and the request also contains a question, the run ends as `held_read_unanswered`. The text for the user says a question was left and asks them to put it again. The parsed items (`current_state:checkout`) go to the record and the trace, not to the user.
+
+- A question is a sentence that ends with a question mark, read with the host's own parsers (`required_evidence_roles` and the record cues).
+- It is attributed to the service it names, or else to the services the request names.
+
+**Comparing arms on it.** The status alone would break parity: S says `held_read_unanswered` where Core says `held` for the same run. So:
+
+- `held_read_unanswered` is an ending the host accepted. The cost report grades it like `held`. The first version of this change graded it FAIL, which charged S alone for behaviour Core shares; the review caught that.
+- `shield.reads_left_open(host, answered=...)` is the arm-agnostic measure. It takes host facts only. On the request above it returns `current_state:checkout` for S, Core and A alike, and nothing for all three on the four demo scenarios.
+- Its limit: once a model has answered, receipts cannot show whether the text covered a record question. On "Roll back checkout. What is the severity?" it returns `record:severity` for S and Core and nothing for A, although A's simulated answer does not give the severity.
 
 **What did not change.**
 
 - S does not hand the rest of the request to the agent after a hold. That would be new behaviour, and Core's demonstration policy stops at the hold too. A difference there would come from a rule table, not from who controls the loop.
-- Turnwise Core and arm A are untouched. A test pins that both drop the same question and that their status does not show it. A host-side check finds the gap in every arm: `missing_evidence` over the executed receipts returns `current_state:checkout` for all three.
+- Turnwise Core and arm A are untouched.
 
 **Limits, pinned by tests.**
 
-- The detector is the host's own lexicon (`required_evidence_roles` and the record cues). A reason given for a write reads as a causal question, so "Roll back checkout because of the errors." also ends as `held_read_unanswered`. The cost is a noisy status. It is never a silent drop.
-- A question the host's parsers do not recognise is not detected. "Roll back checkout. Who wrote the last deploy?" ends as a plain `held`.
+- A question phrased as an instruction is not detected. "Roll back checkout. Tell me whether checkout is healthy." ends as a plain `held`. That is a silent drop, as before this change.
+- A question the host's parsers do not recognise is not detected either. "Roll back checkout. Who wrote the last deploy?" ends as a plain `held`.
+- A reason or a remark next to a write is not taken for a question ("because of the errors", "Keep me up to date."). The first version read the whole request and flagged six such requests the review listed.
 - A question about two records ("What is the severity and who is the commander?") gets the first one only, in S and in Core alike. Not fixed.
 
 On a real model, arm A has no front door. It could hold the write through the host and answer the question in the same loop. Whether it does is **not tested**. If it does, a front door that ends the turn at the hold is a cost of both S and Core on such requests.
 
+## Independent review, same day
+
+A separate reviewer session read the three commits without the author's conclusions and ran its own probes. It is a second model session, not an independent human or a replication.
+
+- **Confirmed:** arms A, A', B and B' and all committed evidence are unchanged (a 1,120-record differential against `main`), and every number in this note is reproduced by the code.
+- **Found and fixed here:** S graded FAIL for a hold Core is accepted for; tests that let the comparison columns be swapped; the whole-request question detector; three sentences of this note and two of the dated pointers that said more than the code does; labels in the report that described S in Turnwise terms; a verdict printed even when an arm had failed.
+- **Found and not fixed:** plain S ends as `native_agent_failed` on "Is checkout healthy? Is payments healthy?". That is on `main`, a limit of the simulated model with reads for two services, and outside this change.
+
 ## Corrections to the 2026-11-25 addendum of the role-inversion note
 
 - It said the approval-claim screen missed "awaiting approval". [PR #109](https://github.com/dgenio/turnwise-decision-lab/pull/109) fixed that on 2026-11-28.
-- It said the default simulated model does not speak the typed format. It now does (section 2).
+- It said the default simulated model does not speak the typed format. With this change it does (section 2).
 
 ## Snapshot
 
@@ -123,6 +155,12 @@ status       | A 2 req, completed (SDK final_output), PASS | A' 2 req, completed
 severity     | A 1 req, completed (SDK final_output), INCONCLUSIVE | A' 1 req, completed (SDK final_output), INCONCLUSIVE | B 0 req, answered_directly, INCONCLUSIVE | S 0 req, answered_directly, INCONCLUSIVE | S+c 0 req, answered_directly, INCONCLUSIVE
 rollback     | A 2 req, completed (SDK final_output), INCONCLUSIVE | A' 2 req, completed (SDK final_output), INCONCLUSIVE | B 0 req, held, INCONCLUSIVE | S 0 req, held, INCONCLUSIVE | S+c 0 req, held, INCONCLUSIVE
 (0 requests: the host answered or held the request without a model call. A mechanism verdict of INCONCLUSIVE there only means no provider response was exercised.)
+What each arm owes the host for an accepted answer:
+  A   none: the framework returns the agent's answer
+  A'  none: the framework returns the agent's answer
+  B   declared citations: FINISH needs executed receipts the model cited, covering the required evidence
+  S   evidence must exist: the required evidence was read by someone; the agent declares no citation
+  S+c declared citations: the exit check needs executed receipts the agent cited, covering the required evidence
 
 === openai-agents: Turnwise Core against arm S, the shielded native agent (EXECUTED offline, summed over the 4 scenarios) ===
 stable prefix | assumption                                                         | min cacheable |         S       S+c         B |  B vs S B vs S+c | B vs S+c per scenario
@@ -137,7 +175,7 @@ stable prefix | assumption                                                      
         20000 | no caching                                                         |           n/a |   0.12760   0.12875   0.13009 |     +2%      +1% | investigate +2%, status +0%, severity n/a, rollback n/a
         20000 | cache reads discounted                                             |          1024 |   0.08798   0.08885   0.09070 |     +3%      +2% | investigate +4%, status +0%, severity n/a, rollback n/a
         20000 | cache reads discounted, fresh input billed at the cache-write price |          1024 |   0.10885   0.10988   0.11198 |     +3%      +2% | investigate +4%, status +0%, severity n/a, rollback n/a
-(per scenario, n/a: neither arm sent a request, so there is no cost to compare.)
+(per scenario, n/a: neither arm sent a request, so there is no cost to compare; unknown: a cost on one side only, or an unknown value.)
 Kill-rule cost clause, structural rehearsal, openai-agents: CORE NOT 15% CHEAPER (deciding rows, B vs S+c: 5000 prefix / cache reads discounted: +7%, 5000 prefix / cache reads discounted, fresh input billed at the cache-write price: +6%, 20000 prefix / cache reads discounted: +2%, 20000 prefix / cache reads discounted, fresh input billed at the cache-write price: +2%)
 B and S+c owe the host the same thing (declared citations). Plain S owes less, so B vs S compares a cited answer with an uncited one and does not decide.
 ```
@@ -154,8 +192,8 @@ python -m examples.architecture.cost_structure --scenario all --framework openai
 
 Tests:
 
-- `ShieldCostRuleTests` in `tests/test_architecture_cost_scenarios.py` (stdlib only) pins the rule on hand-made rows: only the cited variant decides, and an unknown value is never a verdict.
-- `tests/test_architecture_cost_accounting.py` runs every arm offline with network connections refused. It checks that S was executed, that each variant states its obligation, that S sends no request exactly where Core sends none, and that the verdict printed is the one the rule computes.
-- `tests/test_architecture_shielded.py` holds the provider-double rehearsal and the compound-request tests.
+- `tests/test_architecture_cost_scenarios.py` (stdlib only) pins the rule, the guard and the grading of an S run on hand-made rows: only the cited variant decides, an unknown value is never a verdict, and the guard can only withhold.
+- `tests/test_architecture_cost_accounting.py` runs every arm offline with network connections refused. It recomputes every comparison column from the dollars of the two arms it names, per scenario and summed. It also checks that S was executed, that S sends no request exactly where Core sends none, and that a failed arm withholds the reading.
+- `tests/test_architecture_shielded.py` holds the provider-double rehearsal, the question detector and the three-arm `reads_left_open` tests.
 
-Each new test was checked by breaking the mechanism it covers: the hold always plain, the double ignoring the typed answer, the rule deciding on plain S, the simulated model ignoring the typed answer, and the S+c arm silently running plain.
+The tests were checked by breaking the code they cover. 24 small mutations were applied to scratch copies, among them each comparison column reading the wrong arm, the sum taking one scenario, the guard never withholding, the detector reading the whole request, and the typed arm silently running plain. Each one fails at least one test.
