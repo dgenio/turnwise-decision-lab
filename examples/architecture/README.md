@@ -337,6 +337,7 @@ For the OpenAI Agents SDK pair the same command also runs **arm S**, the shielde
 - **Core is not 15% cheaper than S+c.** Summed over the four scenarios, it is +2% to +7% in the four deciding rows (cache-aware, 5,000- and 20,000-token stable prefix) and +1% to +27% over all rows.
 - **S sends no request exactly where Core sends none.** The host rules that answer or hold without a model are the same.
 - **The verdict is withheld** (`NOT EVALUABLE`) if B or S+c failed in any scenario or a deciding row is missing.
+- **Plain S checks less than Core.** On a question about two services, with a simulated model that answers about one, plain S returns the partial answer as `finished`; Core and S+c refuse it. Plain S only asks whether the evidence was read, and its host reads it itself.
 
 Simulated and structural, as above; it cannot trigger or satisfy #88's kill rule. Details: [arm S in the cost report](../../docs/arm-s-comparator-parity-2026-12-05.md).
 

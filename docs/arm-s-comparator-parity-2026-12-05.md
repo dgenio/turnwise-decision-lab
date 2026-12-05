@@ -131,13 +131,37 @@ Every arm in the report now states what it owes the host (`CITATION_OBLIGATIONS`
 
 On a real model, arm A has no front door. It could hold the write through the host and answer the question in the same loop. Whether it does is **not tested**. If it does, a front door that ends the turn at the hold is a cost of both S and Core on such requests.
 
+## 5. A question about two services: what each obligation does with a partial answer
+
+Added after the review, which found plain S ending as `native_agent_failed` on "Is checkout healthy? Is payments healthy?".
+
+**Cause.** A limit of the simulated model, not of S. It answers about one service, the first one named, and it took the last receipt per tool as its evidence. Only in S does the host read for every named service before the agent runs, so only there was the last receipt the other service's, and the double raised. It now uses the receipts about the service it answers. A differential over 186 records against the previous commit shows no change in A, A', B or the cost report, and none in S on single-service requests. The differences left over are wall-clock fields that also differ between two runs of the same commit.
+
+**What that uncovered.** With the double no longer raising, the same partial answer ("checkout is degraded ...", nothing about payments) reaches four different host obligations:
+
+| Arm | What it owes the host | Ends as | Model calls |
+|---|---|---|---|
+| A | nothing | `completed`, the partial answer is returned | 2 |
+| B, Turnwise Core | declared citations | `held`, unresolved: `FINISH` is refused for missing `current_state:payments` | 1 |
+| **S, plain (the default)** | evidence must exist | **`finished`, the same partial answer is returned** | 1 |
+| S+c | declared citations | `insufficient_evidence`, unresolved, after one feedback round | 2 |
+
+- **Plain S accepts an answer that Core and S+c refuse.** Its exit check asks whether the required evidence was read. In S the host reads it itself, so the check passes whatever the agent did with it.
+- **This is the concrete reason B is compared with S+c and not with plain S.** On this request plain S is cheaper than Core because it checks less, not because it does the same job for less.
+- **`reads_left_open` cannot see it.** It returns `current_state:payments` for A and nothing for plain S, although both returned the same answer. It is a lower bound and it is not neutral towards plain S; its docstring now says so. Without a declared citation no host fact shows that the agent ignored a receipt.
+- **Refusing is not answering.** Core and S+c end unresolved here. None of the four arms answers the question about payments.
+
+**What this does not show.** How often a real model gives a partial answer, or whether it would cite honestly. The simulated model cites exactly what it used; a real model can cite a receipt and ignore it, which S+c and Core would both accept (pinned earlier as a documented limit).
+
+The default of S did not change. Whether it should become S+c is a decision for #88 and its owner, and this is one piece of evidence for it.
+
 ## Independent review, same day
 
 A separate reviewer session read the three commits without the author's conclusions and ran its own probes. It is a second model session, not an independent human or a replication.
 
 - **Confirmed:** arms A, A', B and B' and all committed evidence are unchanged (a 1,120-record differential against `main`), and every number in this note is reproduced by the code.
 - **Found and fixed here:** S graded FAIL for a hold Core is accepted for; tests that let the comparison columns be swapped; the whole-request question detector; three sentences of this note and two of the dated pointers that said more than the code does; labels in the report that described S in Turnwise terms; a verdict printed even when an arm had failed.
-- **Found and not fixed:** plain S ends as `native_agent_failed` on "Is checkout healthy? Is payments healthy?". That is on `main`, a limit of the simulated model with reads for two services, and outside this change.
+- **Found, and fixed in a later commit:** plain S ended as `native_agent_failed` on "Is checkout healthy? Is payments healthy?". It was already on `main`. Section 5 has the cause and what the fix uncovered.
 
 ## Corrections to the 2026-11-25 addendum of the role-inversion note
 
@@ -195,5 +219,7 @@ Tests:
 - `tests/test_architecture_cost_scenarios.py` (stdlib only) pins the rule, the guard and the grading of an S run on hand-made rows: only the cited variant decides, an unknown value is never a verdict, and the guard can only withhold.
 - `tests/test_architecture_cost_accounting.py` runs every arm offline with network connections refused. It recomputes every comparison column from the dollars of the two arms it names, per scenario and summed. It also checks that S was executed, that S sends no request exactly where Core sends none, and that a failed arm withholds the reading.
 - `tests/test_architecture_shielded.py` holds the provider-double rehearsal, the question detector and the three-arm `reads_left_open` tests.
+
+`APartialAnswerMeetsEachObligation` in the same file pins section 5, one test per arm.
 
 The tests were checked by breaking the code they cover. 24 small mutations were applied to scratch copies, among them each comparison column reading the wrong arm, the sum taking one scenario, the guard never withholding, the detector reading the whole request, and the typed arm silently running plain. Each one fails at least one test.
