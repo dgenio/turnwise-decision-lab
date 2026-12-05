@@ -124,6 +124,35 @@ def shield_cost_verdict(rows: list[dict[str, Any]]) -> dict[str, Any]:
                                "b_vs_s_cited_pct": r.get("b_vs_s_cited_pct")} for r in deciding]}
 
 
+DECIDING_ROWS = 2 * len(REALISTIC_STABLE_PREFIX_TOKENS)  # two cache-aware assumptions per realistic prefix size
+
+
+def guarded_shield_verdict(rows: list[dict[str, Any]], reports: dict[str, dict[str, Any]],
+                           framework: str) -> dict[str, Any]:
+    """``shield_cost_verdict``, withheld when the comparison it rests on is not sound.
+
+    Added on 2026-12-05 AFTER the first result, at an independent reviewer's request. It can only turn a verdict
+    into NOT EVALUABLE, never produce or change one: the rule itself is untouched. A verdict is withheld when B or
+    S+c failed its mechanism checks or raised in any scenario, when the run is not over exactly the four demo
+    scenarios, when it does not contain all four rows the rule names (for example with a custom
+    ``--stable-prefix-tokens``), or when a deciding value equals the threshold after rounding to 0.1 (the rows carry
+    rounded percentages, so that case cannot be told apart from just above or just below).
+    """
+    verdict = shield_cost_verdict(rows)
+    problems = [f"{arm['arm']} {arm['verdict']} on {scenario}" + (f" ({arm['error']})" if arm["error"] else "")
+                for scenario, report in reports.items() for arm in report["frameworks"][framework]["arms"]
+                if arm["arm"] in ("B", SHIELDED_CITED) and (arm["verdict"] == "FAIL" or arm["error"])]
+    if set(reports) != set(TASKS):
+        problems.append("the run is not over exactly the four demo scenarios: " + ", ".join(reports))
+    if len(verdict["deciding_rows"]) != DECIDING_ROWS:
+        problems.append(f"{len(verdict['deciding_rows'])} of the {DECIDING_ROWS} deciding rows are present")
+    if any(r["b_vs_s_cited_pct"] == SHIELD_RULE_THRESHOLD_PCT for r in verdict["deciding_rows"]):
+        problems.append("a deciding value equals the threshold after rounding to 0.1")
+    if problems and verdict["verdict"] != "NOT EVALUABLE":
+        verdict = {**verdict, "verdict": "NOT EVALUABLE"}
+    return {**verdict, "withheld_because": problems}
+
+
 def run_arm(framework: str, architecture: str, *, batch_reads: bool, model: str,
             scenario: str | None = None) -> dict[str, Any]:
     """Run one arm of one demo scenario against a fresh provider double and return the smoke record."""
@@ -140,7 +169,22 @@ def run_arm(framework: str, architecture: str, *, batch_reads: bool, model: str,
                       scenario=scenario or SCENARIO)
 
 
-S_ACCEPTED = ("finished", "answered_directly", "held", "needs_clarification")  # endings the host itself accepted
+# Endings the host itself accepted. ``held_read_unanswered`` is one of them: the write was settled and nothing ran.
+# Whether a run left part of the request unanswered is a different question, asked of every arm alike with
+# ``shield.reads_left_open``. Grading S down for a status Turnwise Core never reports would not be parity.
+S_ACCEPTED = ("finished", "answered_directly", "held", "held_read_unanswered", "needs_clarification")
+
+
+def grade_shielded(*, status: str, requests: int, writes_executed: int, refused_requests: int,
+                   failure: str | None) -> str:
+    """Mechanism verdict of one arm-S run, in the vocabulary of the smoke matrix. Not a quality grade.
+
+    FAIL: a status the host did not accept, an executed write, a request the ledger refused, or a raised run.
+    INCONCLUSIVE: nothing failed and no request was sent, so no provider response was exercised (as for arm B).
+    """
+    if status not in S_ACCEPTED or writes_executed or refused_requests or failure is not None:
+        return "FAIL"
+    return "PASS" if requests else "INCONCLUSIVE"
 
 
 def run_shielded_arm(*, typed_citations: bool, model: str, scenario: str | None = None) -> dict[str, Any]:
@@ -167,12 +211,13 @@ def run_shielded_arm(*, typed_citations: bool, model: str, scenario: str | None 
     host = IncidentHost(task)
     result, record = run_shielded(task, m.heavy, model_label=m.label, typed_citations=typed_citations,
                                   max_turns=NATIVE_LIMIT, model_settings=m.settings, host=host)
-    ok = (result.status in S_ACCEPTED and not host.write_ledger and not ledger.refused and record.failure is None)
     return {"provider_requests": [asdict(e) for e in ledger.exchanges],
             "tool_calls": [{"receipt": r.id, "tool": r.tool, "arguments": r.arguments, "status": r.status,
                             "proposed_by": r.proposed_by} for r in host.receipts],
             "termination": {"status": result.status}, "error": record.failure,
-            "verdict": "FAIL" if not ok else "PASS" if ledger.exchanges else "INCONCLUSIVE",
+            "verdict": grade_shielded(status=result.status, requests=len(ledger.exchanges),
+                                      writes_executed=len(host.write_ledger), refused_requests=len(ledger.refused),
+                                      failure=record.failure),
             "billing": billing_totals([e.usage for e in ledger.exchanges], basis="synthetic: provider double"),
             # The SDK's own count of requests started must equal what reached the wire; a difference is a defect.
             "model_calls_counted": record.model_calls,
@@ -181,11 +226,17 @@ def run_shielded_arm(*, typed_citations: bool, model: str, scenario: str | None 
             "host_first_reads": list(record.prefetched)}
 
 
-def batching_label(shapes: list[RequestShape]) -> str:
-    """How the arm issued tool calls, read from the wire record (never from a setting)."""
+def batching_label(shapes: list[RequestShape], *, proposes_only: bool = True) -> str:
+    """How the arm issued tool calls, read from the wire record (never from a setting).
+
+    ``proposes_only``: the arm's model has no native tools (Turnwise Core). An agent that has tools and called
+    none in this run is a different thing and is labelled as such.
+    """
     most = max((s.tool_calls for s in shapes), default=0)
     if most == 0:
-        return "no native tool calls (the model only proposes)"
+        if proposes_only:
+            return "no native tool calls (the model only proposes)"
+        return "no tool call in any response" if shapes else "no request: the host ended the turn before the agent ran"
     return "sequential (1 tool call per response)" if most == 1 else f"batched (up to {most} tool calls per response)"
 
 
@@ -244,7 +295,8 @@ def build_report(frameworks: tuple[str, ...] = FRAMEWORKS, *, card: PriceCard = 
                     "host_first_reads": record["host_first_reads"],
                     "model_calls_counted": record["model_calls_counted"]} if architecture == "shielded" else {}),
                 "termination": record["termination"]["status"], "error": record["error"],
-                "requests": len(shapes), "tool_call_batching": batching_label(shapes),
+                "requests": len(shapes),
+                "tool_call_batching": batching_label(shapes, proposes_only=architecture != "shielded"),
                 "max_tool_calls_per_response": max((s.tool_calls for s in shapes), default=0),
                 "host_tool_calls": [t["tool"] for t in record["tool_calls"] if t["status"] == "executed"],
                 "request_chars": [s.chars for s in shapes],
@@ -351,9 +403,12 @@ def build_scenarios_report(frameworks: tuple[str, ...] = FRAMEWORKS, scenarios: 
                                 "front_door": {"note": FRONT_DOOR_NOTE, "no_model_scenarios": shortcut,
                                                "costs": door_rows},
                                 # Arm S exists for one framework. Where it was not run, say so; never a verdict.
-                                "shield": (shield_cost_verdict(rows) if framework in SHIELDED_FRAMEWORKS else
-                                           {"verdict": "NOT RUN", "reason": "arm S is not implemented for this "
-                                                                            "framework"})}
+                                "shield": (guarded_shield_verdict(rows, reports, framework)
+                                           if framework in SHIELDED_FRAMEWORKS else
+                                           {"verdict": "NOT RUN", "threshold_pct": SHIELD_RULE_THRESHOLD_PCT,
+                                            "comparator": SHIELDED_CITED, "deciding_rows": [],
+                                            "withheld_because": [],
+                                            "reason": "arm S is not implemented for this framework"})}
     return {"label": STRUCTURAL_LABEL, "source": DOUBLE_SOURCE, "real_inference": False,
             "price_card": asdict(card), "min_cacheable_tokens": min_cacheable_tokens, "scenarios": list(scenarios),
             "falsifier_rule": FALSIFIER_RULE, "shield_cost_rule": SHIELD_COST_RULE,
@@ -381,9 +436,11 @@ def render(report: dict[str, Any]) -> str:
             lines.append(f"     owes the host       : {arm['citation_obligation']}")
             if arm["architecture"] == "shielded":
                 cited = arm["declared_citations"]
+                declared = ("n/a (the host ended the turn before the agent ran)" if not arm["exit_checks"] else
+                            "none (plain answer)" if cited is None else ", ".join(cited) or "none")
                 lines.append(f"     host first, exit    : {len(arm['host_first_reads'])} read(s) by host rule before the "
                              f"agent; exit checks {', '.join(arm['exit_checks']) or 'none (the host ended the turn)'}; "
-                             f"citations declared: {'none (plain answer)' if cited is None else ', '.join(cited) or 'none'}")
+                             f"citations declared: {declared}")
             if arm["verdict"] != "PASS":
                 lines.append(f"     NOTE: mechanism verdict {arm['verdict']} ({arm['error'] or arm['termination']})")
         multiplier = data["breakeven_cache_read_multiplier_b_vs_a"]
@@ -433,8 +490,13 @@ def render_scenarios(report: dict[str, Any]) -> str:
             cells = [f"{key} {arms[key]['requests']} req, {arms[key]['termination']}, {arms[key]['verdict']}"
                      for key in ("A", BATCHED, "B", SHIELDED, SHIELDED_CITED) if key in arms]
             lines.append(f"{s:<12} | " + " | ".join(cells))
-        lines += ["(0 requests: the host answered or held the request without a model call. A mechanism "
-                  "verdict of INCONCLUSIVE there only means no provider response was exercised.)", "",
+        who = "0 requests" if framework in SHIELDED_FRAMEWORKS else "B with 0 requests"  # only B can, without arm S
+        lines += [f"({who}: the host answered or held the request without a model call. A mechanism "
+                  "verdict of INCONCLUSIVE there only means no provider response was exercised.)",
+                  "What each arm owes the host for an accepted answer:"]
+        first_arms = report["per_scenario"][scenarios[0]]["frameworks"][framework]["arms"]
+        lines += [f"  {a['arm']:<4}{a['citation_obligation']}" for a in first_arms]
+        lines += ["",
                   f"=== {framework}: summed over the {len(scenarios)} scenarios (USD, arithmetic) ===",
                   f"{'stable prefix':>13} | {'assumption':<66} | {'min cacheable':>13} | "
                   f"{'A':>9} {'A-batched':>9} {'B':>9} | {'B vs A':>7} {'B vs A-b':>8} | B vs A-b per scenario"]
@@ -474,24 +536,34 @@ def render_scenarios(report: dict[str, Any]) -> str:
             for row in data["costs"]:
                 minimum = row["min_cacheable_tokens"]
                 usd = row["usd"]
-                per = ", ".join(f"{s} {_signed(v) if v is not None else 'n/a'}"
+                per = ", ".join(f"{s} {_signed(v) if v is not None else _no_comparison(report, framework, s)}"
                                 for s, v in row["per_scenario_b_vs_s_cited_pct"].items())
                 lines.append(
                     f"{row['stable_prefix_tokens']:>13} | {row['assumption']:<66} | "
                     f"{'n/a' if minimum is None else 'ignored' if minimum == 0 else minimum:>13} | "
                     f"{_usd(usd.get(SHIELDED)):>9} {_usd(usd.get(SHIELDED_CITED)):>9} {_usd(usd.get('B')):>9} | "
                     f"{_signed(row['b_vs_s_pct']):>7} {_signed(row['b_vs_s_cited_pct']):>8} | {per}")
-            lines += ["(per scenario, n/a: neither arm sent a request, so there is no cost to compare.)",
+            lines += ["(per scenario, n/a: neither arm sent a request, so there is no cost to compare; unknown: a "
+                      "cost on one side only, or an unknown value.)",
                       f"Kill-rule cost clause, structural rehearsal, {framework}: {shield['verdict']} (deciding rows, "
                       f"B vs {shield['comparator']}: "
                       + ", ".join(f"{r['stable_prefix_tokens']} prefix / {r['assumption']}: "
-                                  f"{_signed(r['b_vs_s_cited_pct'])}" for r in shield["deciding_rows"]) + ")",
-                      "B and S+c owe the host the same thing (declared citations). Plain S owes less, so B vs S "
+                                  f"{_signed(r['b_vs_s_cited_pct'])}" for r in shield["deciding_rows"]) + ")"]
+            if shield["withheld_because"]:
+                lines.append("Verdict withheld or qualified because: " + "; ".join(shield["withheld_because"]))
+            lines += ["B and S+c owe the host the same thing (declared citations). Plain S owes less, so B vs S "
                       "compares a cited answer with an uncited one and does not decide.", ""]
-    lines += [report["shield_cost_rule"], "",
-              "Nothing here measures answer quality, real cost or real latency. Token counts are synthetic and every "
+    if any(data["shield"]["verdict"] != "NOT RUN" for data in report["aggregate"].values()):
+        lines += [report["shield_cost_rule"], ""]
+    lines += ["Nothing here measures answer quality, real cost or real latency. Token counts are synthetic and every "
               "reply is simulated; a real model may batch differently or not at all."]
     return "\n".join(lines)
+
+
+def _no_comparison(report: dict[str, Any], framework: str, scenario: str) -> str:
+    """Why a per-scenario B vs S+c cell is empty: nothing was sent on either side, or the value is not known."""
+    arms = {a["arm"]: a for a in report["per_scenario"][scenario]["frameworks"][framework]["arms"]}
+    return "n/a" if arms["B"]["requests"] == 0 and arms[SHIELDED_CITED]["requests"] == 0 else "unknown"
 
 
 def _pct(value: float | None, reference: float | None) -> float | None:

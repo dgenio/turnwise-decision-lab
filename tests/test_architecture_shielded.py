@@ -105,13 +105,48 @@ class HostSideOfTheShield(unittest.TestCase):
             self.assertEqual((first.status, first.unanswered), ("held", ()), task)
             self.assertNotIn("NOT answered", first.answer)
 
-    def test_documented_limit_the_question_detector_is_the_hosts_lexicon_and_errs_towards_unanswered(self):
-        """A reason given for a write reads as a causal question. The cost is a noisy status, never a silent drop."""
-        first = shield.host_first(IncidentHost("Roll back checkout because of the errors."))
-        self.assertEqual(first.status, "held_read_unanswered")
-        # and a question the host's parsers do not recognise is not detected at all
-        first = shield.host_first(IncidentHost("Roll back checkout. Who wrote the last deploy?"))
-        self.assertEqual(first.status, "held")
+    def test_a_reason_or_a_remark_next_to_a_write_is_not_a_question(self):
+        """Found by independent review: the first detector read the whole request and flagged all of these."""
+        for task in ("Roll back checkout because of the errors.", "Roll back checkout. The incident is ongoing.",
+                     "Roll back checkout to get started.", "Roll back checkout. Keep me up to date.",
+                     "Roll back checkout. I will update the status page myself.",
+                     "Roll back checkout. Tell the commander."):
+            first = shield.host_first(IncidentHost(task))
+            self.assertEqual((first.status, first.unanswered), ("held", ()), task)
+
+    def test_a_question_is_about_the_service_it_names_or_else_the_ones_the_request_names(self):
+        for task, left in (("Roll back checkout. Is payments healthy?", ("current_state:payments",)),
+                           ("Roll back checkout. Is it healthy?", ("current_state:checkout",))):
+            self.assertEqual(shield.reads_also_requested(IncidentHost(task)), left, task)
+
+    def test_the_user_is_told_a_question_was_left_and_is_not_shown_internal_role_names(self):
+        first = shield.host_first(IncidentHost("Roll back checkout. Also, is checkout healthy right now?"))
+        self.assertEqual(first.unanswered, ("current_state:checkout",))  # kept for the record and the trace
+        self.assertIn("NOT answered in this turn", first.answer)
+        for internal in ("current_state", "record:", "symptom", "unnamed service"):
+            self.assertNotIn(internal, first.answer)
+
+    def test_documented_limit_a_question_without_a_question_mark_or_outside_the_lexicon_is_not_detected(self):
+        """Then the hold ends as a plain ``held``, as before this check existed. It is a silent drop."""
+        for task in ("Roll back checkout. Tell me whether checkout is healthy.",  # an instruction, no "?"
+                     "Roll back checkout. Who wrote the last deploy?"):  # nothing the host's parsers recognise
+            first = shield.host_first(IncidentHost(task))
+            self.assertEqual((first.status, first.unanswered), ("held", ()), task)
+
+    def test_the_stated_citation_obligations_are_the_ones_the_exit_check_enforces(self):
+        """The report's wording for S and S+c, tied to behaviour so the two cannot drift apart."""
+        from examples.architecture.cost_structure import CITATION_OBLIGATIONS, SHIELDED, SHIELDED_CITED
+
+        host = IncidentHost(INVESTIGATE)
+        shield.host_first(host)  # the host reads the required evidence
+        executed = tuple(r.id for r in host.receipts if r.executed)
+        self.assertTrue(CITATION_OBLIGATIONS[SHIELDED].startswith("evidence must exist"))
+        self.assertTrue(shield.exit_check(host, GOOD)["accepted"])  # plain: nothing declared, evidence exists
+        self.assertFalse(shield.exit_check(IncidentHost(INVESTIGATE), GOOD)["accepted"])  # and it must exist
+        self.assertTrue(CITATION_OBLIGATIONS[SHIELDED_CITED].startswith("declared citations"))
+        self.assertFalse(shield.exit_check(host, GOOD, cited=())["accepted"])
+        self.assertFalse(shield.exit_check(host, GOOD, cited=executed[:1])["accepted"])
+        self.assertTrue(shield.exit_check(host, GOOD, cited=executed)["accepted"])
 
     def test_prefetch_is_exactly_the_hosts_own_evidence_contract(self):
         host = IncidentHost(INVESTIGATE)
@@ -239,6 +274,47 @@ class AHoldIsNotACompletedRead(unittest.TestCase):
         for host in (core_host, native_host):
             self.assertEqual(host.missing_evidence(tuple(r.id for r in host.receipts if r.executed)),
                              ("current_state:checkout",))
+
+    def test_the_note_does_not_say_held_when_the_host_refused_the_write(self):
+        """Found by independent review. Only reachable with a non-default tool budget."""
+        result, record, host, _ = _run(self.COMPOUND, host=IncidentHost(self.COMPOUND, max_tool_calls=0))
+        self.assertEqual([r.status for r in host.receipts], ["rejected"])
+        self.assertTrue(record.unanswered)
+        self.assertFalse(any("was held" in note for note in result.notes), result.notes)
+        self.assertIn("was not carried out", result.answer)
+
+    ANSWERED = ("finished", "answered_directly", "completed (SDK final_output)")  # the run ended with an answer
+
+    def three_arms(self, task):
+        """(arm, host, result) for S, Turnwise Core and the unmodified native agent on the same request."""
+        s_result, _, s_host, _ = _run(task)
+        m = choose_models()
+        core_host = IncidentHost(task)
+        core, _ = run_turnwise(task, m.heavy, m.light, model_label=m.label, host=core_host)
+        m = choose_models()
+        native_host = IncidentHost(task)
+        native = run_conventional(task, m.heavy, model_label=m.label, host=native_host)
+        return (("S", s_host, s_result), ("Core", core_host, core), ("A", native_host, native))
+
+    def left_open(self, task):
+        return {arm: shield.reads_left_open(host, answered=result.status in self.ANSWERED)
+                for arm, host, result in self.three_arms(task)}
+
+    def test_one_host_side_measure_reports_the_same_gap_in_every_arm_whatever_the_status_says(self):
+        """Comparator parity: S says ``held_read_unanswered``, Core says ``held``, A says completed. Counting
+        statuses would charge the gap to S alone. ``reads_left_open`` is asked of every arm in the same way."""
+        statuses = {arm: result.status for arm, _, result in self.three_arms(self.COMPOUND)}
+        self.assertEqual(statuses, {"S": "held_read_unanswered", "Core": "held", "A": "completed (SDK final_output)"})
+        self.assertEqual(self.left_open(self.COMPOUND), dict.fromkeys(("S", "Core", "A"), ("current_state:checkout",)))
+
+    def test_the_measure_reports_nothing_left_on_the_four_demo_scenarios(self):
+        for scenario, task in TASKS.items():
+            self.assertEqual(self.left_open(task), dict.fromkeys(("S", "Core", "A"), ()), scenario)
+
+    def test_documented_limit_once_a_model_has_answered_a_record_question_cannot_be_checked_from_receipts(self):
+        left = self.left_open("Roll back checkout. What is the severity?")
+        self.assertEqual((left["S"], left["Core"]), (("record:severity",), ("record:severity",)))
+        self.assertEqual(left["A"], ())  # A's simulated answer does not give the severity; receipts cannot show that
 
     def test_shared_limit_a_question_about_two_records_gets_the_first_one_only(self):
         task = "What is the severity and who is the commander?"
@@ -500,6 +576,11 @@ class ProviderDoubleRehearsal(unittest.TestCase):
         self.assertTrue(result.answer.startswith("Unresolved"))
         self.assertEqual((len(double.requests), record.model_calls), (2, 2))  # counted, and no third request
         self.assertEqual(len([r for r in host.receipts if r.executed]), 3)  # receipts are kept
+
+    def test_json_that_is_not_a_cited_answer_is_a_named_failure_too(self):
+        result, record, _, _, double = self.run_double(typed=True, faults=[None, "schema_violation"])
+        self.assertEqual((result.status, len(double.requests), record.model_calls), ("native_agent_failed", 2, 2))
+        self.assertIsNone(record.cited)
 
     def test_a_write_the_provider_returns_is_rejected_by_the_host_in_the_typed_loop_too(self):
         result, _, host, _, _ = self.run_double(typed=True, faults=["write_call"])

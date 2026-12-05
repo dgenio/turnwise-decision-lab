@@ -75,7 +75,8 @@ def run_shielded(task: str, model: Any, *, model_label: str, typed_citations: bo
     if first.status is not None:  # the host finished the turn itself: no model was called
         notes = ["no model call: the host's own rule answered or held this request"]
         if first.unanswered:
-            notes.append("NOT complete: the write was held, and the question in the same request was not answered")
+            notes.append("NOT complete: the host settled the write request (see the host action record below); the "
+                         "question in the same request was not answered: " + ", ".join(first.unanswered))
         return (_result(host, task, model_label, first.status, first.answer, rows, 0, typed_citations, notes),
                 ShieldRecord(first.path, unanswered=first.unanswered))
 

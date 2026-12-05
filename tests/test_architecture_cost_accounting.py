@@ -336,9 +336,79 @@ class CostScenariosReportTests(unittest.TestCase):
             if arms["B"]["requests"] == 0:
                 self.assertEqual(arms["S"]["termination"], arms["B"]["termination"], scenario)
 
+    def test_every_comparison_is_recomputed_here_from_the_dollars_it_claims_to_compare(self):
+        """Independent review found that swapping the S columns, or the A' column of #85's verdict, passed the suite."""
+        def pct(usd, arm, reference):
+            ref = usd.get(reference)
+            return None if usd.get(arm) is None or not ref else round(100 * (usd[arm] / ref - 1), 1)
+
+        columns = (("b_vs_a_pct", "A"), ("b_vs_a_batched_pct", "A'"), ("b_vs_s_pct", "S"), ("b_vs_s_cited_pct", "S+c"))
+        for framework in self.module.FRAMEWORKS:
+            per = {s: rep["frameworks"][framework]["costs"] for s, rep in self.report["per_scenario"].items()}
+            for i, row in enumerate(self.report["aggregate"][framework]["costs"]):
+                for arm, total in row["usd"].items():
+                    self.assertAlmostEqual(total, sum(rows[i]["usd"][arm] for rows in per.values()), 12, (framework, arm))
+                for rows in (*per.values(), self.report["aggregate"][framework]["costs"]):
+                    for column, reference in columns:
+                        self.assertEqual(rows[i][column], pct(rows[i]["usd"], "B", reference), (framework, column, i))
+        s_rows = self.report["aggregate"]["openai-agents"]["costs"]
+        self.assertTrue(all(r["usd"]["S+c"] > r["usd"]["S"] > 0 for r in s_rows))  # distinct arms, both non-trivial
+        self.assertTrue(all(r["b_vs_s_cited_pct"] != r["b_vs_s_pct"] for r in s_rows))
+        for row in s_rows:  # per scenario: a number where a model ran, nothing where neither arm sent a request
+            cell = row["per_scenario_b_vs_s_cited_pct"]
+            self.assertEqual({s for s, v in cell.items() if v is None}, {"severity", "rollback"})
+            self.assertEqual({s: v for s, v in cell.items()},
+                             {s: per_row[s] for per_row in [{
+                                 s: rep["frameworks"]["openai-agents"]["costs"][s_rows.index(row)]["b_vs_s_cited_pct"]
+                                 for s, rep in self.report["per_scenario"].items()}] for s in cell})
+
+    def test_the_mechanism_verdict_of_arm_s_is_graded_and_a_failed_arm_withholds_the_reading(self):
+        for scenario, rep in self.report["per_scenario"].items():
+            for arm in rep["frameworks"]["openai-agents"]["arms"]:
+                if arm["architecture"] == "shielded":  # no request means nothing was exercised, never a PASS
+                    self.assertEqual(arm["verdict"], "PASS" if arm["requests"] else "INCONCLUSIVE", (scenario, arm["arm"]))
+        # Independent review: with every S run failing its checks, the report still printed a verdict.
+        with mock.patch.object(self.module, "S_ACCEPTED", ()):
+            broken = self.module.build_scenarios_report(("openai-agents",))
+        arms = [a for rep in broken["per_scenario"].values() for a in rep["frameworks"]["openai-agents"]["arms"]]
+        self.assertTrue(all(a["verdict"] == "FAIL" for a in arms if a["architecture"] == "shielded"))
+        shield = broken["aggregate"]["openai-agents"]["shield"]
+        self.assertEqual(shield["verdict"], "NOT EVALUABLE")
+        self.assertEqual(len(shield["withheld_because"]), 4)  # S+c in each of the four scenarios
+        self.assertIn("Verdict withheld", self.module.render_scenarios(broken))
+        partial = self.module.build_scenarios_report(("openai-agents",), stable_prefix_tokens=(5_000,))
+        self.assertEqual(partial["aggregate"]["openai-agents"]["shield"]["verdict"], "NOT EVALUABLE")
+
+    def test_the_typed_variant_ends_each_scenario_as_the_plain_one_does_and_cites_where_a_model_ran(self):
+        for scenario, rep in self.report["per_scenario"].items():
+            arms = {a["arm"]: a for a in rep["frameworks"]["openai-agents"]["arms"]}
+            plain, cited = arms["S"], arms["S+c"]
+            self.assertEqual((cited["termination"], cited["requests"], cited["host_tool_calls"]),
+                             (plain["termination"], plain["requests"], plain["host_tool_calls"]), scenario)
+            self.assertEqual(bool(cited["declared_citations"]), cited["requests"] > 0, scenario)
+            self.assertIsNone(plain["declared_citations"], scenario)
+
+    def test_the_text_does_not_describe_arm_s_in_turnwise_terms_or_print_a_rule_for_an_arm_that_did_not_run(self):
+        rollback = self.module.render(self.report["per_scenario"]["rollback"])
+        s_part = rollback[rollback.index("S   shielded native agent"):rollback.index("=== openai-agents: the same shapes")]
+        self.assertNotIn("the model only proposes", s_part)
+        self.assertEqual(s_part.count("no request: the host ended the turn before the agent ran"), 2)
+        status = self.module.render(self.report["per_scenario"]["status"])
+        self.assertIn("1  (no tool call in any response)", status[status.index("S   shielded native agent"):])
+        self.assertIn("citations declared: n/a (the host ended the turn before the agent ran)", s_part)
+        text = self.module.render_scenarios(self.report)
+        self.assertIn("What each arm owes the host for an accepted answer:", text)
+        self.assertIn(self.module.SHIELD_COST_RULE, text)
+        self.assertNotIn("Verdict withheld", text)
+        only_llamaindex = {**self.report, "aggregate": {"llamaindex": self.report["aggregate"]["llamaindex"]}}
+        self.assertNotIn(self.module.SHIELD_COST_RULE, self.module.render_scenarios(only_llamaindex))
+
     def test_the_reading_of_core_against_arm_s_comes_from_the_pre_declared_rule(self):
         agg = self.report["aggregate"]
-        self.assertEqual(agg["openai-agents"]["shield"], self.module.shield_cost_verdict(agg["openai-agents"]["costs"]))
+        # The guard added after review withheld nothing here, so the verdict is exactly the pre-declared rule's.
+        self.assertEqual(agg["openai-agents"]["shield"],
+                         {**self.module.shield_cost_verdict(agg["openai-agents"]["costs"]), "withheld_because": []})
+        self.assertLessEqual(set(agg["openai-agents"]["shield"]), set(agg["llamaindex"]["shield"]))  # one JSON shape
         self.assertIn(agg["openai-agents"]["shield"]["verdict"],
                       ("CORE AT LEAST 15% CHEAPER", "CORE NOT 15% CHEAPER", "MIXED"))
         self.assertEqual(agg["openai-agents"]["shield"]["comparator"], "S+c")
