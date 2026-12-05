@@ -15,6 +15,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import MagicMock, patch
+from urllib.request import ProxyHandler, build_opener
 
 from turnwise_lab import provider, provider_cli
 from turnwise_lab.core import Request, Source
@@ -57,8 +58,11 @@ def _loopback_server(payload, status=200):
     server.status = status
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    # The module's opener honours HTTP(S)_PROXY; bypass proxies so the loopback request stays on loopback.
+    direct = build_opener(provider._RefuseRedirects, ProxyHandler({}))
     try:
-        yield server, f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+        with patch.object(provider, "_OPENER", direct):
+            yield server, f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
     finally:
         server.shutdown()
         server.server_close()
@@ -142,8 +146,9 @@ class ProviderRefusalPathTests(unittest.TestCase):
         opener = _no_request_opener()
         with patch.object(provider, "_OPENER", opener):
             for bad in (0, -5, 121):
-                with self.subTest(timeout_s=bad), self.assertRaises(ValueError):
+                with self.subTest(timeout_s=bad), self.assertRaises(ValueError) as ctx:
                     self._call(REMOTE_ENDPOINT, timeout_s=bad)
+                self.assertIn("Timeout", str(ctx.exception))
         opener.open.assert_not_called()
 
     def test_a_2xx_status_other_than_200_is_an_error(self):
