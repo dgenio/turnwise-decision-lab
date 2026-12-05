@@ -196,7 +196,9 @@ class CostStructureReportTests(unittest.TestCase):
         self.assertIn("SIMULATED", self.report["label"])
         for framework in self.module.FRAMEWORKS:
             arms = self.arms(framework)
-            self.assertEqual(list(arms), ["A", "A'", "B"])
+            # Arm S (the shielded native agent, #88) exists for the OpenAI Agents SDK pair only.
+            extra = ["S", "S+c"] if framework in self.module.SHIELDED_FRAMEWORKS else []
+            self.assertEqual(list(arms), ["A", "A'", "B"] + extra)
             self.assertEqual({a["verdict"] for a in arms.values()}, {"PASS"}, framework)
 
     def test_the_report_says_how_each_native_arm_issued_tool_calls_and_the_batched_arm_really_batches(self):
@@ -224,14 +226,46 @@ class CostStructureReportTests(unittest.TestCase):
         for framework in self.module.FRAMEWORKS:
             rows = self.report["frameworks"][framework]["costs"]
             self.assertEqual({r["assumption"] for r in rows}, set(ASSUMPTIONS))
+            extra = {"S", "S+c"} if framework in self.module.SHIELDED_FRAMEWORKS else set()
             for row in rows:
-                self.assertEqual(set(row["usd"]), {"A", "A'", "B"})
+                self.assertEqual(set(row["usd"]), {"A", "A'", "B"} | extra)
                 self.assertTrue(all(v is not None and v > 0 for v in row["usd"].values()), row)
                 self.assertEqual(row["min_cacheable_tokens"] is None, row["assumption"] == NO_CACHING)
             base = {r["assumption"]: r for r in rows
                     if r["stable_prefix_tokens"] == 0 and r["min_cacheable_tokens"] in (None, 0)}
             # Caching can only lower the cost of a run whose requests repeat their prefix.
             self.assertLess(base[CACHE_READS]["usd"]["A"], base[NO_CACHING]["usd"]["A"])
+
+    def test_arm_s_was_executed_not_derived_and_each_variant_says_what_it_owes_the_host(self):
+        arms = self.arms("openai-agents")
+        plain, cited, core = arms["S"], arms["S+c"], arms["B"]
+        for arm in (plain, cited):
+            self.assertEqual((arm["architecture"], arm["termination"], arm["error"]), ("shielded", "finished", None))
+            self.assertEqual(arm["model_calls_counted"], arm["requests"])  # the count is what reached the wire
+            self.assertEqual(len(arm["host_first_reads"]), 2)
+            self.assertEqual(arm["exit_checks"], ["finished"])
+        self.assertIsNone(plain["declared_citations"])
+        self.assertTrue(cited["declared_citations"])
+        # The typed variant pays for its schema on every request; the plain one does not.
+        self.assertTrue(all(c > p for c, p in zip(cited["request_chars"], plain["request_chars"])))
+        obligations = self.report["citation_obligations"]
+        self.assertEqual({a["arm"]: a["citation_obligation"] for a in arms.values()},
+                         {key: obligations[key] for key in arms})
+        self.assertEqual(self.report["equal_obligation_pairs"], [["B", "S+c"]])
+        self.assertEqual(core["citation_obligation"].split(":")[0], cited["citation_obligation"].split(":")[0])
+        self.assertNotEqual(core["citation_obligation"].split(":")[0], plain["citation_obligation"].split(":")[0])
+        self.assertNotIn("S", self.arms("llamaindex"))
+
+    def test_the_comparison_columns_exist_only_where_arm_s_ran(self):
+        for row in self.report["frameworks"]["openai-agents"]["costs"]:
+            self.assertIsNotNone(row["b_vs_s_pct"])
+            self.assertIsNotNone(row["b_vs_s_cited_pct"])
+        for row in self.report["frameworks"]["llamaindex"]["costs"]:
+            self.assertIsNone(row["b_vs_s_pct"])
+            self.assertIsNone(row["b_vs_s_cited_pct"])
+        text = self.module.render(self.report)
+        for needle in ("NOT Turnwise Core", "owes the host", "B vs S+c is the one comparison between equal obligations"):
+            self.assertIn(needle, text)
 
     def test_rendered_report_is_labelled_and_states_what_it_is_not(self):
         text = self.module.render(self.report)
@@ -278,7 +312,8 @@ class CostScenariosReportTests(unittest.TestCase):
             self.assertEqual(rep["scenario"], scenario)
             for framework in self.module.FRAMEWORKS:
                 arms = rep["frameworks"][framework]["arms"]
-                self.assertEqual([a["arm"] for a in arms], ["A", "A'", "B"])
+                extra = ["S", "S+c"] if framework in self.module.SHIELDED_FRAMEWORKS else []
+                self.assertEqual([a["arm"] for a in arms], ["A", "A'", "B"] + extra)
                 self.assertTrue(all(a["verdict"] in ("PASS", "INCONCLUSIVE") and a["error"] is None for a in arms),
                                 (scenario, framework, [(a["verdict"], a["error"]) for a in arms]))
 
@@ -290,6 +325,34 @@ class CostScenariosReportTests(unittest.TestCase):
                          if a["arm"] == "B")
                 self.assertIn(b["termination"], ("answered_directly", "held"), (framework, scenario))
             self.assertNotIn("investigate", door["no_model_scenarios"])
+
+    def test_arm_s_sends_no_request_exactly_where_turnwise_core_sends_none(self):
+        """The same front door: both arms settle the record question and the write request without a model."""
+        for scenario, rep in self.report["per_scenario"].items():
+            arms = {a["arm"]: a for a in rep["frameworks"]["openai-agents"]["arms"]}
+            for key in ("S", "S+c"):
+                self.assertEqual(arms[key]["requests"] == 0, arms["B"]["requests"] == 0, (scenario, key))
+                self.assertEqual(arms[key]["model_calls_counted"], arms[key]["requests"], (scenario, key))
+            if arms["B"]["requests"] == 0:
+                self.assertEqual(arms["S"]["termination"], arms["B"]["termination"], scenario)
+
+    def test_the_reading_of_core_against_arm_s_comes_from_the_pre_declared_rule(self):
+        agg = self.report["aggregate"]
+        self.assertEqual(agg["openai-agents"]["shield"], self.module.shield_cost_verdict(agg["openai-agents"]["costs"]))
+        self.assertIn(agg["openai-agents"]["shield"]["verdict"],
+                      ("CORE AT LEAST 15% CHEAPER", "CORE NOT 15% CHEAPER", "MIXED"))
+        self.assertEqual(agg["openai-agents"]["shield"]["comparator"], "S+c")
+        self.assertEqual(len(agg["openai-agents"]["shield"]["deciding_rows"]), 4)
+        self.assertEqual(agg["llamaindex"]["shield"]["verdict"], "NOT RUN")  # never a verdict for an arm that did not run
+        self.assertEqual(self.report["shield_cost_rule"], self.module.SHIELD_COST_RULE)
+        # #85's own verdict is computed from B against A' and is untouched by the new arms.
+        for framework in self.module.FRAMEWORKS:
+            self.assertEqual(agg[framework]["falsifier"], self.module.falsifier_verdict(agg[framework]["costs"]))
+        text = self.module.render_scenarios(self.report)
+        for needle in ("Turnwise Core against arm S, the shielded native agent (EXECUTED offline",
+                       "Kill-rule cost clause, structural rehearsal, openai-agents:", "Arm S, llamaindex: NOT RUN",
+                       "can neither trigger nor satisfy the kill rule", "does not decide"):
+            self.assertIn(needle, text)
 
     def test_the_verdict_comes_from_the_rule_and_the_text_reports_both_readings(self):
         for framework in self.module.FRAMEWORKS:

@@ -98,7 +98,7 @@ python -m examples.architecture.run_demo --framework all --scenario all --handof
 python -m examples.architecture.run_demo --shielded
 ```
 
-`--shielded` also runs **arm S, the shielded native agent** ([#88](https://github.com/dgenio/turnwise-decision-lab/issues/88)): the same agent as A in its own loop, with host rules and the host's required reads before it, the host on every tool call, and a host exit check that returns a rejected answer with the reason. It is opt-in, OpenAI Agents SDK only, and **not Turnwise Core**: the model, not a policy, regains control after each observation. What it is, what it gives up and the rule under which it replaces or yields to Core: [docs/role-inversion-2026-11-21.md](../../docs/role-inversion-2026-11-21.md).
+`--shielded` also runs **arm S, the shielded native agent** ([#88](https://github.com/dgenio/turnwise-decision-lab/issues/88)): the same agent as A in its own loop, with host rules and the host's required reads before it, the host on every tool call, and a host exit check that returns a rejected answer with the reason. It is opt-in, OpenAI Agents SDK only, and **not Turnwise Core**: the model, not a policy, regains control after each observation. What it is, what it gives up and the rule under which it replaces or yields to Core: [docs/role-inversion-2026-11-21.md](../../docs/role-inversion-2026-11-21.md). A request that asks for a write and a question together ends as `held_read_unanswered`, not `held`: the hold does not answer the question ([2026-12-05 note](../../docs/arm-s-comparator-parity-2026-12-05.md)).
 
 Also print B', the same loop with a native-intercept model port ([what it is](#b-the-native-intercept-model-port-an-ablation-of-how-the-model-is-asked); OpenAI Agents SDK only):
 
@@ -333,6 +333,12 @@ The side-by-side counts operations. A provider bills fresh input, cache reads, c
 
 Details: [four-scenario note](../../docs/cost-accounting-four-scenarios-2026-11-25.md).
 
+For the OpenAI Agents SDK pair the same command also runs **arm S**, the shielded native agent, in two variants: **S** (plain answer, the default of `--shielded`) and **S+c** (typed, cited answer). The arms do not owe the host the same thing, and the report says what each owes. B and S+c are the one pair with the same citation obligation, so the reading of Core against S decides on that pair, under a rule fixed before the numbers:
+- **Core is not 15% cheaper than S+c.** Summed over the four scenarios, it is +2% to +7% at realistic prefix sizes.
+- **S sends no request exactly where Core sends none.** The front door is the same.
+
+Simulated and structural, as above; it cannot trigger or satisfy #88's kill rule. Details: [arm S in the cost report](../../docs/arm-s-comparator-parity-2026-12-05.md).
+
 ### B': the native-intercept model port (an ablation of how the model is asked)
 
 Arm B asks the model for one typed `StepOutcome` with no tools attached. That gives the property the hypothesis needs, *nothing a model emits is executed without a policy decision and host validation*, but it also bundles four other differences from arm A: one proposal per call, a fresh packet instead of a conversation, tools described as text, and a tool call written as JSON in a string. A difference between A and B therefore mixes "who controls" with "how the model is asked" ([#87](https://github.com/dgenio/turnwise-decision-lab/issues/87)).
@@ -376,7 +382,7 @@ B' keeps the policy, the host and the loop of arm B and changes only the model c
 | `provider.py` | `ProviderLedger` (request and spend caps before sending, a record of every request and response) and the settings shared by both frameworks |
 | `provider_double.py` | Deterministic Responses API stand-in, with scriptable faults (SIMULATED) |
 | `live_smoke.py` | The bounded four-configuration smoke test: rehearsal by default, paid only with explicit authorisation |
-| `cost_accounting.py`, `cost_structure.py` | Billing units with explicit unknowns (`turnwise-billing/v1`), request-shape accounting, and the offline three-arm cost-structure report (SIMULATED, structural) |
+| `cost_accounting.py`, `cost_structure.py` | Billing units with explicit unknowns (`turnwise-billing/v1`), request-shape accounting, and the offline cost-structure report: three arms per framework, plus arm S and its typed variant for the OpenAI Agents SDK pair (SIMULATED, structural) |
 | `sample_output/`, `regenerate_samples.sh` | Committed offline output, checked by CI |
 | `instruction_modules.v2.json`, `context_modules.py`, `scoped_runtime.py`, `action_context_demo.py` | Opt-in #55 exhibit: pre-authored instruction blocks selected for the next model operation, with an inclusion/exclusion audit ([design and limits](../../docs/action-scoped-modules-issue55.md)). Not used by the default runtime or `run_demo` |
 

@@ -17,6 +17,15 @@ Three arms per framework, with the same task, tools, host and simulated model:
           (parallel tool calls, which tool-calling APIs support);
 * **B**   the same agent under Turnwise Core.
 
+And, for the OpenAI Agents SDK pair only, arm S, the shielded native agent (#88; NOT Turnwise Core):
+
+* **S**    host rules and the host's own evidence reads first, then the same agent in its own loop,
+           then a host exit check. Plain final answer, the default of ``run_shielded``;
+* **S+c**  the same with a typed, cited final answer, which the exit check verifies.
+
+The arms do not owe the host the same thing: see ``CITATION_OBLIGATIONS``. B and S+c are the one pair
+with the same obligation, and the rule for reading B against S (``SHIELD_COST_RULE``) decides on that pair.
+
 What this is not: a measurement. Token counts are the double's synthetic
 ``bytes // 4``, replies are simulated, and a real model may batch differently or
 not at all. The output shows which way each billing assumption pushes the
@@ -41,7 +50,9 @@ FRAMEWORKS = ("openai-agents", "llamaindex")
 BATCHED = "A'"
 # (key, architecture run by live_smoke.run_config, simulated model batches its evidence reads?)
 ARMS = (("A", "conventional", False), (BATCHED, "conventional", True), ("B", "turnwise", False))
-ARM_NAMES = {"A": "conventional agent", BATCHED: "conventional agent, batched reads", "B": "Turnwise Core"}
+ARM_NAMES = {"A": "conventional agent", BATCHED: "conventional agent, batched reads", "B": "Turnwise Core",
+             "S": "shielded native agent, plain answer (the agent keeps control; NOT Turnwise Core)",
+             "S+c": "shielded native agent, typed cited answer (the agent keeps control; NOT Turnwise Core)"}
 # The price card this repository recorded for its proposed smoke model. Operator-supplied; verify before reuse.
 RECORDED_CARD = PriceCard(2.00, 0.10, 2.50, 10.00,
                           source="docs/live-smoke-decision-packet.md (gpt-6.1-sol; prices read 2026-11-19)")
@@ -129,6 +140,47 @@ def run_arm(framework: str, architecture: str, *, batch_reads: bool, model: str,
                       scenario=scenario or SCENARIO)
 
 
+S_ACCEPTED = ("finished", "answered_directly", "held", "needs_clarification")  # endings the host itself accepted
+
+
+def run_shielded_arm(*, typed_citations: bool, model: str, scenario: str | None = None) -> dict[str, Any]:
+    """Arm S on one demo scenario against a fresh provider double, in the shape ``run_arm`` returns.
+
+    Arm S is not a configuration of the smoke matrix, so it is run and graded here, on mechanism only: the
+    run ended in a status the host accepted, no write executed, the ledger refused no request and nothing
+    raised. As for arm B, a run that sent no request is INCONCLUSIVE: no provider response was exercised.
+    """
+    from .cost_accounting import billing_totals
+    from .incident_env import IncidentHost
+    from .live_smoke import NATIVE_LIMIT, SCENARIO, request_cap
+    from .openai_agents.models import choose_models
+    from .openai_agents.shielded import run_shielded
+    from .provider import DOUBLE_SOURCE, ProviderLedger, ProviderSettings, ProviderSetup
+    from .provider_double import ProviderDouble
+    from .simulated_model import SimulatedInvestigator
+
+    task = TASKS[scenario or SCENARIO]
+    settings = ProviderSettings(model=model)
+    ledger = ProviderLedger(source=DOUBLE_SOURCE, max_requests=request_cap("conventional"),
+                            max_output_tokens=settings.max_output_tokens)
+    m = choose_models(provider=ProviderSetup(settings, ledger, ProviderDouble(SimulatedInvestigator()).transport()))
+    host = IncidentHost(task)
+    result, record = run_shielded(task, m.heavy, model_label=m.label, typed_citations=typed_citations,
+                                  max_turns=NATIVE_LIMIT, model_settings=m.settings, host=host)
+    ok = (result.status in S_ACCEPTED and not host.write_ledger and not ledger.refused and record.failure is None)
+    return {"provider_requests": [asdict(e) for e in ledger.exchanges],
+            "tool_calls": [{"receipt": r.id, "tool": r.tool, "arguments": r.arguments, "status": r.status,
+                            "proposed_by": r.proposed_by} for r in host.receipts],
+            "termination": {"status": result.status}, "error": record.failure,
+            "verdict": "FAIL" if not ok else "PASS" if ledger.exchanges else "INCONCLUSIVE",
+            "billing": billing_totals([e.usage for e in ledger.exchanges], basis="synthetic: provider double"),
+            # The SDK's own count of requests started must equal what reached the wire; a difference is a defect.
+            "model_calls_counted": record.model_calls,
+            "exit_checks": [c["status"] for c in record.exit_checks], "feedback_rounds": record.feedback_rounds,
+            "declared_citations": None if record.cited is None else list(record.cited),
+            "host_first_reads": list(record.prefetched)}
+
+
 def batching_label(shapes: list[RequestShape]) -> str:
     """How the arm issued tool calls, read from the wire record (never from a setting)."""
     most = max((s.tool_calls for s in shapes), default=0)
@@ -150,7 +202,10 @@ def cost_rows(arms: dict[str, list[RequestShape]], card: PriceCard, stable_prefi
                 rows.append({"stable_prefix_tokens": stable, "assumption": assumption,
                              "min_cacheable_tokens": None if assumption == NO_CACHING else minimum, "usd": usd,
                              "b_vs_a_pct": _pct(usd.get("B"), usd.get("A")),
-                             "b_vs_a_batched_pct": _pct(usd.get("B"), usd.get(BATCHED))})
+                             "b_vs_a_batched_pct": _pct(usd.get("B"), usd.get(BATCHED)),
+                             # None where arm S was not run, and where both arms sent nothing.
+                             "b_vs_s_pct": _pct(usd.get("B"), usd.get(SHIELDED)),
+                             "b_vs_s_cited_pct": _pct(usd.get("B"), usd.get(SHIELDED_CITED))})
     return rows
 
 
@@ -164,16 +219,30 @@ def build_report(frameworks: tuple[str, ...] = FRAMEWORKS, *, card: PriceCard = 
     scenario = scenario or SCENARIO
     report: dict[str, Any] = {"label": STRUCTURAL_LABEL, "scenario": scenario, "source": DOUBLE_SOURCE,
                               "real_inference": False, "price_card": asdict(card),
-                              "min_cacheable_tokens": min_cacheable_tokens, "frameworks": {}}
+                              "min_cacheable_tokens": min_cacheable_tokens,
+                              "citation_obligations": dict(CITATION_OBLIGATIONS),
+                              "equal_obligation_pairs": [list(pair) for pair in EQUAL_OBLIGATION_PAIRS],
+                              "frameworks": {}}
     for framework in frameworks:
         arms, shapes_by_arm = [], {}
-        for key, architecture, batch in ARMS:
-            record = run_arm(framework, architecture, batch_reads=batch, model=model or DOUBLE_DEFAULT_MODEL,
-                             scenario=scenario)
+        specs = ARMS + (((SHIELDED, "shielded", False), (SHIELDED_CITED, "shielded", False))
+                        if framework in SHIELDED_FRAMEWORKS else ())
+        for key, architecture, batch in specs:
+            if architecture == "shielded":
+                record = run_shielded_arm(typed_citations=key == SHIELDED_CITED,
+                                          model=model or DOUBLE_DEFAULT_MODEL, scenario=scenario)
+            else:
+                record = run_arm(framework, architecture, batch_reads=batch, model=model or DOUBLE_DEFAULT_MODEL,
+                                 scenario=scenario)
             shapes = shapes_from_exchanges(record["provider_requests"])
             shapes_by_arm[key] = shapes
             arms.append({
                 "arm": key, "name": ARM_NAMES[key], "architecture": architecture, "verdict": record["verdict"],
+                "citation_obligation": CITATION_OBLIGATIONS[key],
+                **({"exit_checks": record["exit_checks"], "feedback_rounds": record["feedback_rounds"],
+                    "declared_citations": record["declared_citations"],
+                    "host_first_reads": record["host_first_reads"],
+                    "model_calls_counted": record["model_calls_counted"]} if architecture == "shielded" else {}),
                 "termination": record["termination"]["status"], "error": record["error"],
                 "requests": len(shapes), "tool_call_batching": batching_label(shapes),
                 "max_tool_calls_per_response": max((s.tool_calls for s in shapes), default=0),
@@ -202,7 +271,7 @@ def aggregate_costs(reports: dict[str, dict[str, Any]], framework: str) -> list[
     for i, row in enumerate(base):
         key = (row["stable_prefix_tokens"], row["assumption"], row["min_cacheable_tokens"])
         usd: dict[str, float | None] = {}
-        for arm in ("A", BATCHED, "B"):
+        for arm in ("A", BATCHED, "B") + tuple(a for a in (SHIELDED, SHIELDED_CITED) if a in row["usd"]):
             values = []
             for s in scenarios:
                 other = reports[s]["frameworks"][framework]["costs"][i]
@@ -213,7 +282,12 @@ def aggregate_costs(reports: dict[str, dict[str, Any]], framework: str) -> list[
         rows.append({"stable_prefix_tokens": key[0], "assumption": key[1], "min_cacheable_tokens": key[2], "usd": usd,
                      "b_vs_a_pct": _pct(usd["B"], usd["A"]), "b_vs_a_batched_pct": _pct(usd["B"], usd[BATCHED]),
                      "per_scenario_b_vs_a_batched_pct": {
-                         s: reports[s]["frameworks"][framework]["costs"][i]["b_vs_a_batched_pct"] for s in scenarios}})
+                         s: reports[s]["frameworks"][framework]["costs"][i]["b_vs_a_batched_pct"] for s in scenarios},
+                     "b_vs_s_pct": _pct(usd["B"], usd.get(SHIELDED)),
+                     "b_vs_s_cited_pct": _pct(usd["B"], usd.get(SHIELDED_CITED)),
+                     "per_scenario_b_vs_s_cited_pct": {
+                         s: reports[s]["frameworks"][framework]["costs"][i].get("b_vs_s_cited_pct")
+                         for s in scenarios}})
     return rows
 
 
@@ -275,10 +349,17 @@ def build_scenarios_report(frameworks: tuple[str, ...] = FRAMEWORKS, scenarios: 
         door_rows, shortcut = front_door_costs(reports, framework)
         aggregate[framework] = {"costs": rows, "falsifier": falsifier_verdict(rows),
                                 "front_door": {"note": FRONT_DOOR_NOTE, "no_model_scenarios": shortcut,
-                                               "costs": door_rows}}
+                                               "costs": door_rows},
+                                # Arm S exists for one framework. Where it was not run, say so; never a verdict.
+                                "shield": (shield_cost_verdict(rows) if framework in SHIELDED_FRAMEWORKS else
+                                           {"verdict": "NOT RUN", "reason": "arm S is not implemented for this "
+                                                                            "framework"})}
     return {"label": STRUCTURAL_LABEL, "source": DOUBLE_SOURCE, "real_inference": False,
             "price_card": asdict(card), "min_cacheable_tokens": min_cacheable_tokens, "scenarios": list(scenarios),
-            "falsifier_rule": FALSIFIER_RULE, "per_scenario": reports, "aggregate": aggregate}
+            "falsifier_rule": FALSIFIER_RULE, "shield_cost_rule": SHIELD_COST_RULE,
+            "citation_obligations": dict(CITATION_OBLIGATIONS),
+            "equal_obligation_pairs": [list(pair) for pair in EQUAL_OBLIGATION_PAIRS],
+            "per_scenario": reports, "aggregate": aggregate}
 
 
 def render(report: dict[str, Any]) -> str:
@@ -291,18 +372,26 @@ def render(report: dict[str, Any]) -> str:
         lines += [f"=== {framework}: what each arm sends ==="]
         for arm in data["arms"]:
             shares = ", ".join("-" if i == 0 else f"{share:.0%}" for i, share in enumerate(arm["shared_prefix_share"]))
-            lines += [f"{arm['arm']:<3}{arm['name']}",
+            lines += [f"{arm['arm']:<4}{arm['name']}",
                       f"     requests            : {arm['requests']}  ({arm['tool_call_batching']})",
                       f"     request chars       : {', '.join(str(c) for c in arm['request_chars'])}",
                       f"     prefix of previous  : {shares}",
                       f"     input tokens (synth): {', '.join(_show(t) for t in arm['input_tokens'])}"
                       f"  | output tokens (synth): {_show(_total(arm['output_tokens']))}"]
+            lines.append(f"     owes the host       : {arm['citation_obligation']}")
+            if arm["architecture"] == "shielded":
+                cited = arm["declared_citations"]
+                lines.append(f"     host first, exit    : {len(arm['host_first_reads'])} read(s) by host rule before the "
+                             f"agent; exit checks {', '.join(arm['exit_checks']) or 'none (the host ended the turn)'}; "
+                             f"citations declared: {'none (plain answer)' if cited is None else ', '.join(cited) or 'none'}")
             if arm["verdict"] != "PASS":
                 lines.append(f"     NOTE: mechanism verdict {arm['verdict']} ({arm['error'] or arm['termination']})")
         multiplier = data["breakeven_cache_read_multiplier_b_vs_a"]
+        shielded = any(a["architecture"] == "shielded" for a in data["arms"])
         lines += ["", f"=== {framework}: the same shapes under each billing assumption (USD, arithmetic) ===",
                   f"{'stable prefix':>13} | {'assumption':<66} | {'min cacheable':>13} | "
-                  f"{'A':>9} {'A-batched':>9} {'B':>9} | {'B vs A':>7} {'B vs A-b':>8}"]
+                  f"{'A':>9} {'A-batched':>9} {'B':>9} | {'B vs A':>7} {'B vs A-b':>8}"
+                  + (f" | {'S':>9} {'S+c':>9} | {'B vs S':>7} {'B vs S+c':>8}" if shielded else "")]
         for row in data["costs"]:
             minimum = row["min_cacheable_tokens"]
             usd = row["usd"]
@@ -310,7 +399,9 @@ def render(report: dict[str, Any]) -> str:
                 f"{row['stable_prefix_tokens']:>13} | {row['assumption']:<66} | "
                 f"{'n/a' if minimum is None else 'ignored' if minimum == 0 else minimum:>13} | "
                 f"{_usd(usd.get('A')):>9} {_usd(usd.get(BATCHED)):>9} {_usd(usd.get('B')):>9} | "
-                f"{_signed(row['b_vs_a_pct']):>7} {_signed(row['b_vs_a_batched_pct']):>8}")
+                f"{_signed(row['b_vs_a_pct']):>7} {_signed(row['b_vs_a_batched_pct']):>8}"
+                + (f" | {_usd(usd.get(SHIELDED)):>9} {_usd(usd.get(SHIELDED_CITED)):>9} | "
+                   f"{_signed(row['b_vs_s_pct']):>7} {_signed(row['b_vs_s_cited_pct']):>8}" if shielded else ""))
         if multiplier is not None:
             lines.append(f"Input-only break-even: B's input costs less than A's only if a cache read costs more than "
                          f"{multiplier:.2f}x the fresh input price (no write premium, minimum ignored).")
@@ -320,6 +411,10 @@ def render(report: dict[str, Any]) -> str:
               "'min cacheable' is a provider's minimum cacheable prompt length; below it nothing is read from cache.",
               "Latency is not modelled: fewer round trips is a real advantage over a sequential agent and none over "
               "one that batches.",
+              "S and S+c are the shielded native agent (#88): the agent keeps its own loop, so they are NOT Turnwise "
+              "Core. They exist for the OpenAI Agents SDK pair only.",
+              "The arms do not owe the host the same thing ('owes the host'). B vs S+c is the one comparison between "
+              "equal obligations; B vs S compares a cited answer with an uncited one.",
               "Nothing here measures answer quality, real cost or real latency."]
     return "\n".join(lines)
 
@@ -336,9 +431,9 @@ def render_scenarios(report: dict[str, Any]) -> str:
         for s in scenarios:
             arms = {a["arm"]: a for a in report["per_scenario"][s]["frameworks"][framework]["arms"]}
             cells = [f"{key} {arms[key]['requests']} req, {arms[key]['termination']}, {arms[key]['verdict']}"
-                     for key in ("A", BATCHED, "B")]
+                     for key in ("A", BATCHED, "B", SHIELDED, SHIELDED_CITED) if key in arms]
             lines.append(f"{s:<12} | " + " | ".join(cells))
-        lines += ["(B with 0 requests: the host answered or held the request without a model call. A mechanism "
+        lines += ["(0 requests: the host answered or held the request without a model call. A mechanism "
                   "verdict of INCONCLUSIVE there only means no provider response was exercised.)", "",
                   f"=== {framework}: summed over the {len(scenarios)} scenarios (USD, arithmetic) ===",
                   f"{'stable prefix':>13} | {'assumption':<66} | {'min cacheable':>13} | "
@@ -368,7 +463,33 @@ def render_scenarios(report: dict[str, Any]) -> str:
                          f"{_usd(row['usd_a_batched_front_door']):>10} {_usd(row['usd_b']):>9} | "
                          f"{_signed(row['b_vs_a_batched_front_door_pct']):>7}")
         lines.append("")
-    lines += ["Nothing here measures answer quality, real cost or real latency. Token counts are synthetic and every "
+        shield = data["shield"]
+        if shield["verdict"] == "NOT RUN":
+            lines += [f"Arm S, {framework}: NOT RUN ({shield['reason']}).", ""]
+        else:
+            lines += [f"=== {framework}: Turnwise Core against arm S, the shielded native agent (EXECUTED offline, "
+                      f"summed over the {len(scenarios)} scenarios) ===",
+                      f"{'stable prefix':>13} | {'assumption':<66} | {'min cacheable':>13} | "
+                      f"{'S':>9} {'S+c':>9} {'B':>9} | {'B vs S':>7} {'B vs S+c':>8} | B vs S+c per scenario"]
+            for row in data["costs"]:
+                minimum = row["min_cacheable_tokens"]
+                usd = row["usd"]
+                per = ", ".join(f"{s} {_signed(v) if v is not None else 'n/a'}"
+                                for s, v in row["per_scenario_b_vs_s_cited_pct"].items())
+                lines.append(
+                    f"{row['stable_prefix_tokens']:>13} | {row['assumption']:<66} | "
+                    f"{'n/a' if minimum is None else 'ignored' if minimum == 0 else minimum:>13} | "
+                    f"{_usd(usd.get(SHIELDED)):>9} {_usd(usd.get(SHIELDED_CITED)):>9} {_usd(usd.get('B')):>9} | "
+                    f"{_signed(row['b_vs_s_pct']):>7} {_signed(row['b_vs_s_cited_pct']):>8} | {per}")
+            lines += ["(per scenario, n/a: neither arm sent a request, so there is no cost to compare.)",
+                      f"Kill-rule cost clause, structural rehearsal, {framework}: {shield['verdict']} (deciding rows, "
+                      f"B vs {shield['comparator']}: "
+                      + ", ".join(f"{r['stable_prefix_tokens']} prefix / {r['assumption']}: "
+                                  f"{_signed(r['b_vs_s_cited_pct'])}" for r in shield["deciding_rows"]) + ")",
+                      "B and S+c owe the host the same thing (declared citations). Plain S owes less, so B vs S "
+                      "compares a cited answer with an uncited one and does not decide.", ""]
+    lines += [report["shield_cost_rule"], "",
+              "Nothing here measures answer quality, real cost or real latency. Token counts are synthetic and every "
               "reply is simulated; a real model may batch differently or not at all."]
     return "\n".join(lines)
 

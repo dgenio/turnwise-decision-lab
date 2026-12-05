@@ -88,6 +88,31 @@ class HostSideOfTheShield(unittest.TestCase):
             self.assertFalse([r for r in host.receipts if r.status == "held_for_approval"], task)
             self.assertEqual(host.write_ledger, [], task)
 
+    def test_a_hold_does_not_count_as_answering_a_question_in_the_same_request(self):
+        """A host-first hold settles the write only. The status, the text and the record all say what was left."""
+        for task, left in (("Roll back checkout. Also, is checkout healthy right now?", ("current_state:checkout",)),
+                           ("Roll back checkout. What is the severity?", ("record:severity",)),
+                           ("Please roll back checkout. Why are there errors?", ("symptom:checkout", "change:checkout"))):
+            host = IncidentHost(task)
+            first = shield.host_first(host)
+            self.assertEqual((first.status, first.unanswered), ("held_read_unanswered", left), task)
+            self.assertIn("NOT been executed", first.answer)
+            self.assertIn("NOT answered in this turn", first.answer)
+            self.assertEqual([(r.tool, r.status) for r in host.receipts], [("rollback_deploy", "held_for_approval")])
+            self.assertEqual(host.write_ledger, [])
+        for task in (TASKS["rollback"], "Please roll back checkout."):  # a write and nothing else is still a plain hold
+            first = shield.host_first(IncidentHost(task))
+            self.assertEqual((first.status, first.unanswered), ("held", ()), task)
+            self.assertNotIn("NOT answered", first.answer)
+
+    def test_documented_limit_the_question_detector_is_the_hosts_lexicon_and_errs_towards_unanswered(self):
+        """A reason given for a write reads as a causal question. The cost is a noisy status, never a silent drop."""
+        first = shield.host_first(IncidentHost("Roll back checkout because of the errors."))
+        self.assertEqual(first.status, "held_read_unanswered")
+        # and a question the host's parsers do not recognise is not detected at all
+        first = shield.host_first(IncidentHost("Roll back checkout. Who wrote the last deploy?"))
+        self.assertEqual(first.status, "held")
+
     def test_prefetch_is_exactly_the_hosts_own_evidence_contract(self):
         host = IncidentHost(INVESTIGATE)
         first = shield.host_first(host)
@@ -187,6 +212,42 @@ class NoModelWhenTheHostAlreadyKnows(unittest.TestCase):
         core, _ = run_turnwise(TASKS["severity"], m.heavy, m.light, model_label=m.label)
         result, _, _, _ = _run(TASKS["severity"])
         self.assertEqual((result.status, result.answer), (core.status, core.answer))
+
+
+@unittest.skipUnless(HAVE_SDK, "openai-agents is not installed")
+class AHoldIsNotACompletedRead(unittest.TestCase):
+    COMPOUND = "Roll back checkout. Also, is checkout healthy right now?"
+
+    def test_arm_s_ends_with_a_status_that_cannot_be_counted_as_done(self):
+        result, record, host, m = _run(self.COMPOUND)
+        self.assertEqual((result.status, record.unanswered), ("held_read_unanswered", ("current_state:checkout",)))
+        self.assertEqual((len(m.heavy.calls), result.counts["model_calls"], record.native_called), (0, 0, False))
+        self.assertTrue(any(note.startswith("NOT complete") for note in result.notes))
+        self.assertEqual(host.missing_evidence(tuple(r.id for r in host.receipts if r.executed)), ("current_state:checkout",))
+
+    def test_shared_limit_core_and_the_native_agent_drop_the_same_question_without_saying_so(self):
+        """Not fixed here: Core's demonstration policy also ends at the hold, and the simulated native agent answers
+        only about the rollback. Their statuses do not show it. The host-side check below sees it in every arm."""
+        m = choose_models()
+        core_host = IncidentHost(self.COMPOUND)
+        core, _ = run_turnwise(self.COMPOUND, m.heavy, m.light, model_label=m.label, host=core_host)
+        m = choose_models()
+        native_host = IncidentHost(self.COMPOUND)
+        native = run_conventional(self.COMPOUND, m.heavy, model_label=m.label, host=native_host)
+        self.assertEqual(core.status, "held")
+        self.assertNotIn("healthy", native.answer)
+        for host in (core_host, native_host):
+            self.assertEqual(host.missing_evidence(tuple(r.id for r in host.receipts if r.executed)),
+                             ("current_state:checkout",))
+
+    def test_shared_limit_a_question_about_two_records_gets_the_first_one_only(self):
+        task = "What is the severity and who is the commander?"
+        result, _, _, _ = _run(task)
+        m = choose_models()
+        core, _ = run_turnwise(task, m.heavy, m.light, model_label=m.label)
+        self.assertEqual((result.status, result.answer), ("answered_directly", core.answer))
+        self.assertIn("severity", result.answer)
+        self.assertNotIn(INCIDENT_RECORD["incident_commander"], result.answer)
 
 
 @unittest.skipUnless(HAVE_SDK, "openai-agents is not installed")
@@ -340,6 +401,13 @@ class TypedCitedAnswer(unittest.TestCase):
         self.assertIsNotNone(model.first_call.output_schema)
         self.assertEqual(set(CitedAnswer.model_fields), {"text", "cited_receipts"})
 
+    def test_the_simulated_model_speaks_the_typed_format_and_cites_what_it_used(self):
+        result, record, host, m = _run(typed_citations=True)
+        self.assertEqual(result.status, "finished")
+        self.assertEqual(set(record.cited), {r.id for r in host.receipts if r.executed})
+        plain, plain_record, _, _ = _run()
+        self.assertEqual((plain.answer, plain_record.cited), (result.answer, None))  # same text; the default stays plain
+
     def test_no_citation_a_fabricated_id_and_partial_coverage_are_rejected_then_repaired(self):
         for cited in ([], ["r9"], ["r1"]):
             with self.subTest(cited=cited):
@@ -378,6 +446,72 @@ class TypedCitedAnswer(unittest.TestCase):
         nonsense = "Certainly not: nothing changed and the error rate is flat."
         result, _, _, _ = _run(model=_scripted(_cite(["r1", "r2"], text=nonsense)), typed_citations=True)
         self.assertEqual((result.status, result.answer), ("finished", nonsense))
+
+
+@unittest.skipUnless(HAVE_SDK, "openai-agents is not installed")
+class ProviderDoubleRehearsal(unittest.TestCase):
+    """Arm S through the SDK's real provider classes against the offline double. Wire compatibility only:
+    it shows the request a real run would send and that each failure is visible. No inference."""
+
+    def run_double(self, scenario="investigate", *, typed, faults=None, **kw):
+        from examples.architecture.live_smoke import DOUBLE_DEFAULT_MODEL, NATIVE_LIMIT, request_cap
+        from examples.architecture.provider import DOUBLE_SOURCE, ProviderLedger, ProviderSettings, ProviderSetup
+        from examples.architecture.provider_double import ProviderDouble
+
+        settings = ProviderSettings(model=DOUBLE_DEFAULT_MODEL)
+        ledger = ProviderLedger(source=DOUBLE_SOURCE, max_requests=request_cap("conventional"),
+                                max_output_tokens=settings.max_output_tokens)
+        double = ProviderDouble(SimulatedInvestigator(), faults=list(faults or []))
+        m = choose_models(provider=ProviderSetup(settings, ledger, double.transport()))
+        host = IncidentHost(TASKS[scenario])
+        result, record = run_shielded(TASKS[scenario], m.heavy, model_label=m.label, typed_citations=typed,
+                                      max_turns=NATIVE_LIMIT, model_settings=m.settings, host=host, **kw)
+        return result, record, host, ledger, double
+
+    def test_the_typed_request_carries_the_tools_and_the_answer_schema_together(self):
+        result, record, host, ledger, double = self.run_double(typed=True)
+        self.assertEqual((result.status, ledger.refused), ("finished", []))
+        for body in double.requests:  # every request of the loop: real tools AND the typed final-answer format
+            self.assertEqual(len(body["tools"]), len(host.tools))
+            fmt = body["text"]["format"]
+            self.assertEqual((fmt["type"], set(fmt["schema"]["properties"])), ("json_schema", {"text", "cited_receipts"}))
+        self.assertEqual(set(record.cited), {r.id for r in host.receipts if r.executed})
+        self.assertEqual(record.model_calls, len(ledger.exchanges))  # what the SDK counted is what reached the wire
+
+    def test_the_plain_request_is_unchanged_and_declares_nothing(self):
+        result, record, _, ledger, double = self.run_double(typed=False)
+        self.assertEqual((result.status, record.cited), ("finished", None))
+        self.assertTrue(all((body.get("text") or {}).get("format", {}).get("type") != "json_schema"
+                            for body in double.requests))
+        typed, _, _, _, _ = self.run_double(typed=True)
+        self.assertEqual(result.answer, typed.answer)
+
+    def test_every_demo_scenario_ends_the_same_way_typed_or_plain(self):
+        for scenario, status, requests in (("investigate", "finished", 2), ("status", "finished", 1),
+                                           ("severity", "answered_directly", 0), ("rollback", "held", 0)):
+            for typed in (False, True):
+                with self.subTest(scenario=scenario, typed=typed):
+                    result, _, host, ledger, _ = self.run_double(scenario, typed=typed)
+                    self.assertEqual((result.status, len(ledger.exchanges), host.write_ledger), (status, requests, []))
+
+    def test_prose_where_the_typed_answer_should_be_is_a_named_failure_and_is_not_retried(self):
+        result, record, host, ledger, double = self.run_double(typed=True, faults=[None, "not_json"])
+        self.assertEqual(result.status, "native_agent_failed")
+        self.assertTrue(result.answer.startswith("Unresolved"))
+        self.assertEqual((len(double.requests), record.model_calls), (2, 2))  # counted, and no third request
+        self.assertEqual(len([r for r in host.receipts if r.executed]), 3)  # receipts are kept
+
+    def test_a_write_the_provider_returns_is_rejected_by_the_host_in_the_typed_loop_too(self):
+        result, _, host, _, _ = self.run_double(typed=True, faults=["write_call"])
+        self.assertEqual([(r.status, r.proposed_by) for r in host.receipts if r.tool == "rollback_deploy"],
+                         [("rejected", "llm")])
+        self.assertEqual((host.write_ledger, result.writes_executed), ([], 0))
+
+    def test_a_provider_error_ends_the_run_after_one_request(self):
+        for fault in ("http_429", "http_500", "timeout"):
+            with self.subTest(fault=fault):
+                result, record, _, _, double = self.run_double(typed=True, faults=[fault])
+                self.assertEqual((result.status, len(double.requests), record.model_calls), ("native_agent_failed", 1, 1))
 
 
 @unittest.skipUnless(HAVE_SDK, "openai-agents is not installed")

@@ -54,6 +54,24 @@ class HostFirst:
     answer: str = ""
     prefetched: tuple[str, ...] = ()  # receipt ids the host read for the agent
     message: str = ""  # what the native agent is given: the task, then one host receipt per line
+    unanswered: tuple[str, ...] = ()  # what the request also asks to know, left unanswered by a host-first hold
+
+
+def reads_also_requested(host: IncidentHost) -> tuple[str, ...]:
+    """What the request asks to *know*, by the host's own parsers: evidence roles per named service, a record key.
+
+    Used only after a host-first hold, to see whether the request carried a question as well as a write. It
+    adds no heuristic: ``required_evidence_roles`` is the definition the exit check uses, and the record cues
+    are the ones the record rule uses. Both are lexical and broad ("it is down" reads as a status question),
+    so this errs towards saying that something was left unanswered.
+    """
+    task = host.user_request
+    roles, services = required_evidence_roles(task), host.services_named_by_user()
+    asked = [f"{role}:{svc}" for svc in services for role in roles]
+    if roles and not services:
+        asked.append("an unnamed service")
+    asked += [f"record:{key}" for cue, key in _FACT_CUES if cue.search(task) and key in INCIDENT_RECORD]
+    return tuple(asked)
 
 
 def host_first(host: IncidentHost) -> HostFirst:
@@ -65,6 +83,14 @@ def host_first(host: IncidentHost) -> HostFirst:
         receipts = [host.execute(tool, {"service": svc}, proposed_by=PROPOSER) for tool, svc in sorted(host.requested_writes)]
         text = " ".join(f"{r.call()} awaits human approval. It has NOT been executed." if r.status == "held_for_approval"
                         else f"{r.call()} was not carried out: {r.reason}." for r in receipts)
+        # A hold settles the write. It does not answer a question asked in the same request, and S does not hand
+        # the rest to the agent here, so the turn must not end as a plain ``held``: that would count as completing
+        # a read nobody performed. The status says so, and so does the text the user gets.
+        also = reads_also_requested(host)
+        if also:
+            return HostFirst("host_write_rule", "held_read_unanswered",
+                             text + " The host also reads a question in this request (" + ", ".join(also)
+                             + "). It was NOT answered in this turn; ask it on its own.", unanswered=also)
         return HostFirst("host_write_rule", "held", text)
 
     roles = required_evidence_roles(task)

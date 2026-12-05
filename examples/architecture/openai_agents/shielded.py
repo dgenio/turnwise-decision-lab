@@ -56,6 +56,7 @@ class ShieldRecord:
     feedback_rounds: int = 0  # how many rejected answers went back to the agent
     cited: tuple[str, ...] | None = None  # typed variant only: what the last answer cited
     failure: str | None = None
+    unanswered: tuple[str, ...] = ()  # set when a host-first hold left a question in the same request unanswered
 
 
 def run_shielded(task: str, model: Any, *, model_label: str, typed_citations: bool = False, max_feedback: int = 1,
@@ -72,9 +73,11 @@ def run_shielded(task: str, model: Any, *, model_label: str, typed_citations: bo
     first = host_first(host)
     rows = _host_rows(host, first)
     if first.status is not None:  # the host finished the turn itself: no model was called
-        return (_result(host, task, model_label, first.status, first.answer, rows, 0, typed_citations,
-                        ["no model call: the host's own rule answered or held this request"]),
-                ShieldRecord(first.path))
+        notes = ["no model call: the host's own rule answered or held this request"]
+        if first.unanswered:
+            notes.append("NOT complete: the write was held, and the question in the same request was not answered")
+        return (_result(host, task, model_label, first.status, first.answer, rows, 0, typed_citations, notes),
+                ShieldRecord(first.path, unanswered=first.unanswered))
 
     record = ShieldRecord(first.path, native_called=True, prefetched=first.prefetched)
     agent = build_agent(model, model_settings, checklist=checklist)
