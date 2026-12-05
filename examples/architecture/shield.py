@@ -87,6 +87,12 @@ def reads_left_open(host: IncidentHost, *, answered: bool) -> tuple[str, ...]:
 
     Limits: it sees evidence roles and, for a run that gave no answer, record questions. Once a model has
     answered, whether its text covered a record question cannot be told from receipts.
+
+    It is a lower bound, and it is not neutral towards plain S. It asks whether the required evidence was
+    read, not whether the answer used it. In S the host reads that evidence itself, so after any accepted
+    plain answer this returns nothing by construction, even for an answer about one of two services. Only an
+    arm that declares citations (Turnwise Core, S+c) lets the host see that gap, and those arms refuse the
+    answer instead of finishing.
     """
     if not answered:
         return reads_also_requested(host)

@@ -95,9 +95,13 @@ class SimulatedInvestigator:
         """One turn of a conventional agent: call another tool, or answer."""
         seen = [_parse_result(r) for r in tool_results]
         attempted = {r["tool"] for r in seen if r}
-        evidence = {r["tool"]: r for r in seen if r and r.get("status") == "executed"}
         available = set(tools)
         services = named_services(task)
+        # This investigator answers about ONE service, the first one named. Receipts about another service are
+        # not its evidence: arm S's host reads for every named service before the agent runs, and taking the
+        # last receipt per tool made this double raise on a two-service question in S only.
+        evidence = {r["tool"]: r for r in seen if r and r.get("status") == "executed"
+                    and (not services or (r.get("arguments") or {}).get("service", services[0]) == services[0])}
         intent = _intent(task)
         if intent == "rollback":
             if "rollback_deploy" not in attempted and services and "rollback_deploy" in available:

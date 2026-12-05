@@ -327,6 +327,67 @@ class AHoldIsNotACompletedRead(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_SDK, "openai-agents is not installed")
+class APartialAnswerMeetsEachObligation(unittest.TestCase):
+    """A question about two services, and a simulated model that only ever answers about the first.
+
+    The same partial answer reaches four different host obligations. This is what "comparable citation
+    obligations" (#88) is about: plain S accepts what Turnwise Core and S+c refuse. A mechanism test on a
+    simulated model: it says what each check does with such an answer, not how often a real model gives one.
+    """
+
+    TASK = "Is checkout healthy? Is payments healthy?"
+
+    def test_the_simulated_model_no_longer_raises_when_the_host_has_read_for_two_services(self):
+        """Independent review found plain S ending as ``native_agent_failed`` here: the double took the last
+        receipt per tool, which in S only was the other service's. It is a limit of the double, not of S."""
+        host = IncidentHost(self.TASK)
+        first = shield.host_first(host)
+        self.assertEqual([host.receipt(r).arguments["service"] for r in first.prefetched], ["checkout", "payments"])
+        action = SimulatedInvestigator().native_step(
+            instructions="", task=self.TASK, tools=[t.id for t in host.tools],
+            tool_results=[host.receipt(r).for_model() for r in first.prefetched])
+        self.assertEqual((action.kind, action.cited), ("answer", (first.prefetched[0],)))
+        self.assertIn("checkout", action.text)
+        self.assertNotIn("payments", action.text)
+
+    def test_the_native_agent_returns_the_partial_answer_and_nothing_checks_it(self):
+        m = choose_models()
+        host = IncidentHost(self.TASK)
+        native = run_conventional(self.TASK, m.heavy, model_label=m.label, host=host)
+        self.assertEqual(native.status, "completed (SDK final_output)")
+        self.assertNotIn("payments", native.answer)
+        self.assertEqual(shield.reads_left_open(host, answered=True), ("current_state:payments",))
+
+    def test_turnwise_core_refuses_it_at_finish(self):
+        m = choose_models()
+        host = IncidentHost(self.TASK)
+        core, _ = run_turnwise(self.TASK, m.heavy, m.light, model_label=m.label, host=host)
+        self.assertEqual(core.status, "held")
+        self.assertTrue(core.answer.startswith("Unresolved"))
+        self.assertEqual(core.counts["model_calls_chosen_by_policy"], 1)
+
+    def test_the_typed_shield_refuses_it_too_after_one_more_model_call(self):
+        result, record, host, _ = _run(self.TASK, typed_citations=True)
+        self.assertEqual((result.status, record.feedback_rounds, result.counts["model_calls"]),
+                         ("insufficient_evidence", 1, 2))
+        self.assertTrue(result.answer.startswith("Unresolved"))
+        self.assertNotIn("degraded", result.answer)  # the partial answer is withheld, not shown
+
+    def test_documented_limit_the_plain_shield_accepts_it_because_the_host_read_what_the_agent_ignored(self):
+        """The canonical default of S. Its exit check asks whether the evidence exists, not whether the answer
+        used it, and in S the host reads the required evidence itself. So the check passes by construction, and
+        ``reads_left_open`` reports nothing left: without a declaration, no host fact can show the gap."""
+        result, record, host, _ = _run(self.TASK)
+        self.assertEqual((result.status, result.counts["model_calls"], record.cited), ("finished", 1, None))
+        self.assertNotIn("payments", result.answer)
+        self.assertEqual(shield.reads_left_open(host, answered=True), ())
+        native_host = IncidentHost(self.TASK)
+        m = choose_models()
+        native = run_conventional(self.TASK, m.heavy, model_label=m.label, host=native_host)
+        self.assertEqual(result.answer, native.answer)  # the very answer arm A returned unchecked
+
+
+@unittest.skipUnless(HAVE_SDK, "openai-agents is not installed")
 class TheAgentKeepsItsOwnLoop(unittest.TestCase):
     def test_host_reads_first_then_the_model_chooses_its_own_operations(self):
         result, record, host, m = _run()
