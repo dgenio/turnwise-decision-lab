@@ -64,6 +64,55 @@ FALSIFIER_RULE = (
     "but do not decide.")
 
 
+# ---- Arm S (the shielded native agent, #88) in this report. Declared on 2026-12-05, BEFORE any four-scenario
+# number for arm S was computed, and not to be changed after seeing results.
+SHIELDED = "S"  # plain final answer: the canonical default of ``run_shielded``
+SHIELDED_CITED = "S+c"  # typed, cited final answer (``typed_citations=True``)
+SHIELDED_FRAMEWORKS = ("openai-agents",)  # arm S exists for this pair only
+# What the host demands of an accepted answer, per arm. A cost comparison between two arms with different
+# obligations compares different jobs, so every comparison in this report names the pair it uses.
+CITATION_OBLIGATIONS = {
+    "A": "none: the framework returns the agent's answer",
+    BATCHED: "none: the framework returns the agent's answer",
+    "B": "declared citations: FINISH needs executed receipts the model cited, covering the required evidence",
+    SHIELDED: "evidence must exist: the required evidence was read by someone; the agent declares no citation",
+    SHIELDED_CITED: "declared citations: the exit check needs executed receipts the agent cited, covering the "
+                    "required evidence",
+}
+# The only pair of arms with the same obligation. Plain S is stricter than A and weaker than B.
+EQUAL_OBLIGATION_PAIRS = (("B", SHIELDED_CITED),)
+SHIELD_RULE_THRESHOLD_PCT = -15.0
+SHIELD_COST_RULE = (
+    "Structural rehearsal of the cost clause of #88's kill rule ('keep Core as primary only if it is ... at least "
+    "15% cheaper in billed cost'). Declared on 2026-12-05, before any four-scenario number for arm S was computed. "
+    "Known at that time: the showcase-only numbers of the archived PR #101 (B between 2% and 44% above typed S on "
+    "'investigate') and #108's derived front-door row (B within -1% to +3% of A' given the same no-model "
+    "shortcuts). Prediction: Core is NOT at least 15% cheaper than S. Deciding rows: the same as #85's, the 5,000- "
+    "and 20,000-token stable-prefix rows under both cache-aware assumptions with the minimum cacheable length "
+    "applied, each arm's structural USD summed over the four demo scenarios. Comparator: S+c, the typed cited "
+    "variant, because Core's FINISH carries a citation obligation and plain S does not; plain S is reported and "
+    "does not decide. Verdict: CORE AT LEAST 15% CHEAPER if B vs S+c is at or below -15% in every deciding row, "
+    "CORE NOT 15% CHEAPER if it is above -15% in every one, MIXED otherwise. This is arithmetic on simulated "
+    "request shapes. It can neither trigger nor satisfy the kill rule, which needs billed cost from real runs "
+    "under #9.")
+
+
+def shield_cost_verdict(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Apply SHIELD_COST_RULE to aggregated cost rows (each carrying ``b_vs_s_cited_pct``)."""
+    deciding = [r for r in rows if r["stable_prefix_tokens"] in REALISTIC_STABLE_PREFIX_TOKENS
+                and r["assumption"] != NO_CACHING and r["min_cacheable_tokens"]]
+    values = [r.get("b_vs_s_cited_pct") for r in deciding]
+    if not deciding or any(v is None for v in values):
+        verdict = "NOT EVALUABLE"
+    else:
+        hits = [v <= SHIELD_RULE_THRESHOLD_PCT for v in values]
+        verdict = ("CORE AT LEAST 15% CHEAPER" if all(hits) else "CORE NOT 15% CHEAPER" if not any(hits) else "MIXED")
+    return {"verdict": verdict, "threshold_pct": SHIELD_RULE_THRESHOLD_PCT, "comparator": SHIELDED_CITED,
+            "deciding_rows": [{"stable_prefix_tokens": r["stable_prefix_tokens"], "assumption": r["assumption"],
+                               "min_cacheable_tokens": r["min_cacheable_tokens"],
+                               "b_vs_s_cited_pct": r.get("b_vs_s_cited_pct")} for r in deciding]}
+
+
 def run_arm(framework: str, architecture: str, *, batch_reads: bool, model: str,
             scenario: str | None = None) -> dict[str, Any]:
     """Run one arm of one demo scenario against a fresh provider double and return the smoke record."""

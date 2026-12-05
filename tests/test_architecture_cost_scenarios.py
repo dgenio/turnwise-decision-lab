@@ -9,9 +9,11 @@ from __future__ import annotations
 import unittest
 
 from examples.architecture.cost_accounting import CACHE_READS, CACHE_READS_AND_WRITES, NO_CACHING
-from examples.architecture.cost_structure import (BATCHED, FALSIFIER_RULE, FALSIFIER_THRESHOLD_PCT, FRONT_DOOR_NOTE,
-                                                  REALISTIC_STABLE_PREFIX_TOKENS, aggregate_costs, falsifier_verdict,
-                                                  front_door_costs)
+from examples.architecture.cost_structure import (BATCHED, CITATION_OBLIGATIONS, EQUAL_OBLIGATION_PAIRS, FALSIFIER_RULE,
+                                                  FALSIFIER_THRESHOLD_PCT, FRONT_DOOR_NOTE,
+                                                  REALISTIC_STABLE_PREFIX_TOKENS, SHIELD_COST_RULE,
+                                                  SHIELD_RULE_THRESHOLD_PCT, SHIELDED, SHIELDED_CITED, aggregate_costs,
+                                                  falsifier_verdict, front_door_costs, shield_cost_verdict)
 from examples.architecture.incident_env import TASKS
 
 
@@ -50,6 +52,45 @@ class FalsifierRuleTests(unittest.TestCase):
     def test_an_unknown_value_makes_the_verdict_not_evaluable_never_a_pass(self):
         self.assertEqual(falsifier_verdict(deciding([-30.0, None, -30.0, -30.0]))["verdict"], "NOT EVALUABLE")
         self.assertEqual(falsifier_verdict([row(0, NO_CACHING, None, -50.0)])["verdict"], "NOT EVALUABLE")
+
+
+class ShieldCostRuleTests(unittest.TestCase):
+    """The rule for reading B against arm S, fixed before any four-scenario S number existed (#88)."""
+
+    @staticmethod
+    def rows(values, key="b_vs_s_cited_pct"):
+        keys = [(s, a) for s in REALISTIC_STABLE_PREFIX_TOKENS for a in (CACHE_READS, CACHE_READS_AND_WRITES)]
+        return [{"stable_prefix_tokens": s, "assumption": a, "min_cacheable_tokens": 1024, key: v}
+                for (s, a), v in zip(keys, values)]
+
+    def test_the_rule_states_its_date_its_comparator_what_was_known_and_what_it_cannot_decide(self):
+        self.assertEqual(SHIELD_RULE_THRESHOLD_PCT, -15.0)
+        for needle in ("Declared on 2026-12-05, before any four-scenario number for arm S was computed",
+                       "Known at that time", "Prediction: Core is NOT at least 15% cheaper than S",
+                       "Comparator: S+c", "plain S is reported and does not decide",
+                       "can neither trigger nor satisfy the kill rule"):
+            self.assertIn(needle, SHIELD_COST_RULE)
+
+    def test_the_verdict_needs_every_deciding_row_on_one_side(self):
+        self.assertEqual(shield_cost_verdict(self.rows([-15.0, -40.0, -16.0, -20.0]))["verdict"], "CORE AT LEAST 15% CHEAPER")
+        self.assertEqual(shield_cost_verdict(self.rows([-14.9, 0.0, 30.0, 5.0]))["verdict"], "CORE NOT 15% CHEAPER")
+        self.assertEqual(shield_cost_verdict(self.rows([-20.0, 5.0, 5.0, 5.0]))["verdict"], "MIXED")
+
+    def test_only_the_cited_variant_decides_and_an_unknown_value_is_never_a_verdict(self):
+        plain_only = self.rows([-50.0] * 4, key="b_vs_s_pct")  # plain S says "much cheaper"; it does not decide
+        self.assertEqual(shield_cost_verdict(plain_only)["verdict"], "NOT EVALUABLE")
+        self.assertEqual(shield_cost_verdict(self.rows([-30.0, None, -30.0, -30.0]))["verdict"], "NOT EVALUABLE")
+        self.assertEqual(shield_cost_verdict([])["verdict"], "NOT EVALUABLE")
+        self.assertEqual(shield_cost_verdict(self.rows([1.0] * 4))["comparator"], SHIELDED_CITED)
+
+    def test_every_arm_states_its_citation_obligation_and_only_like_is_paired_with_like(self):
+        self.assertEqual(set(CITATION_OBLIGATIONS), {"A", BATCHED, "B", SHIELDED, SHIELDED_CITED})
+        kind = {arm: text.split(":")[0] for arm, text in CITATION_OBLIGATIONS.items()}
+        self.assertEqual(kind["B"], kind[SHIELDED_CITED])
+        self.assertNotEqual(kind["B"], kind[SHIELDED])
+        self.assertNotEqual(kind["A"], kind[SHIELDED])  # plain S is stricter than A, so that pair is unequal too
+        self.assertEqual(EQUAL_OBLIGATION_PAIRS, (("B", SHIELDED_CITED),))
+        self.assertTrue(all(kind[a] == kind[b] for a, b in EQUAL_OBLIGATION_PAIRS))
 
 
 class AggregateTests(unittest.TestCase):
