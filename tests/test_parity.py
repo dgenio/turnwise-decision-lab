@@ -161,8 +161,10 @@ class ParityRejectionTests(unittest.TestCase):
         self.assertEqual(report["declared_treatments"],
                          ["decision_controlled: cache_regime differs from heavy_only (predeclared: cache ablation)"])
 
-    def test_access_lists_are_unordered_but_not_deduplicated(self):
-        self.b["permissions"] = ["read", "read"]
+    def test_access_lists_are_compared_as_unordered_multisets(self):
+        self.a["capabilities"], self.b["capabilities"] = ["x", "y"], ["y", "x"]
+        self.assertTrue(audit(self.data)["structural_parity_passed"])
+        self.b["permissions"] = ["read", "read"]  # same members, different multiplicity
         self.assertBlocked("non-negotiable parity mismatch in permissions")
 
     def test_access_fields_must_be_arrays_of_strings_and_audit_never_raises(self):
@@ -227,7 +229,6 @@ class ParityRejectionTests(unittest.TestCase):
         summary = audit(self.data)["arm_summaries"]["decision_controlled"]
         self.assertEqual(summary["billed_usd_if_complete"], 0.875)
         del self.b["events"][0]["billed_usd"]  # absent is unmeasured, never 0
-        self.b["declared_event_counts"]["decision"] = 1
         summary = audit(self.data)["arm_summaries"]["decision_controlled"]
         self.assertIsNone(summary["billed_usd_if_complete"])
 
@@ -240,6 +241,17 @@ class ParityRejectionTests(unittest.TestCase):
             self.b["events"][2][key] = 0
         del self.b["events"][0]["output_tokens"]
         self.assertBlocked("event[0]: output_tokens must be a nonnegative integer (0 for rules)")
+
+    def test_context_events_carry_token_counts_like_decision_and_model_events(self):
+        context = {"kind": "context", "duration_ms": 2, "billed_usd": None, "input_tokens_new": 7,
+                   "input_tokens_cached": 0, "output_tokens": 0}
+        self.b["events"].insert(1, context)
+        self.b["declared_event_counts"]["context"] = 1
+        report = audit(self.data)
+        self.assertTrue(report["structural_parity_passed"], report)
+        self.assertEqual(report["arm_summaries"]["decision_controlled"]["input_tokens_new"], 57)
+        del context["output_tokens"]
+        self.assertBlocked("event[1]: output_tokens must be a nonnegative integer (0 for rules)")
 
     def test_token_and_duration_totals_are_reported_per_arm(self):
         summary = audit(self.data)["arm_summaries"]["decision_controlled"]
@@ -270,6 +282,20 @@ class ParityRejectionTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.b["events"][2]["prompt_source_ids"] = bad
                 self.assertBlocked("event[2]: model prompt_source_ids must be a list")
+
+    def test_initial_context_sources_are_receipts_independently_of_host_facts(self):
+        for arm in (self.a, self.b):
+            arm["host_facts"] = []  # so "incident-id" is visible only through initial_context_sources
+        self.assertTrue(audit(self.data)["structural_parity_passed"])
+        for arm in (self.a, self.b):
+            arm["initial_context_sources"] = []
+        self.assertBlocked("model saw sources without earlier retrieval/tool/initial-context receipt: ['incident-id']")
+
+    def test_host_facts_are_receipts_independently_of_initial_context_sources(self):
+        for arm in (self.a, self.b):
+            arm["initial_context_sources"] = []  # so "incident-id" is visible only through host_facts
+        report = audit(self.data)
+        self.assertTrue(report["structural_parity_passed"], report)
 
     def test_initial_context_counts_as_a_receipt_but_only_for_declared_sources(self):
         self.b["events"][2]["prompt_source_ids"] = ["rb-timeouts"]  # available to the arm, never retrieved
