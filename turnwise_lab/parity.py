@@ -25,8 +25,20 @@ TOKEN_KINDS = frozenset({"decision", "context", "model"})
 def _normalized(value: Any) -> Any:
     """Only explicitly unordered access lists are normalized for parity."""
     if isinstance(value, list):
-        return tuple(sorted(value))
+        # key=repr: a malformed list (mixed types) must compare, not raise; the caller reports it as a blocker.
+        return tuple(sorted(value, key=repr))
     return value
+
+
+def _ids(value: Any) -> set[str]:
+    """The ids of a well-formed access list; a malformed one contributes none.
+
+    ``audit`` has already recorded a blocker for any such field, so treating it as empty
+    only keeps the audit reporting instead of crashing (null, non-list or non-string entries).
+    """
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return set(value)
+    return set()
 
 
 def audit(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -100,9 +112,9 @@ def audit(manifest: dict[str, Any]) -> dict[str, Any]:
         for kind in KINDS:
             if type(counts.get(kind)) is not int or counts[kind] < 0:
                 blockers.append(f"{name}: declared_event_counts.{kind} must be a nonnegative integer")
-        visible = set(a.get("host_facts", [])) | set(a.get("initial_context_sources", []))
-        permitted_sources = (set(a.get("host_facts", [])) | set(a.get("available_documents", []))
-                             | set(a.get("available_tool_facts", [])))
+        visible = _ids(a.get("host_facts")) | _ids(a.get("initial_context_sources"))
+        permitted_sources = (_ids(a.get("host_facts")) | _ids(a.get("available_documents"))
+                             | _ids(a.get("available_tool_facts")))
         observed: Counter = Counter()
         computed, cached, output = 0, 0, 0
         documented_duration = 0.0
